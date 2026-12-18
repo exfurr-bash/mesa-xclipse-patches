@@ -1,0 +1,26 @@
+diff --git a/include/vulkan/vk_android_native_buffer.h b/include/vulkan/vk_android_native_buffer.h
+index 21f82ef57a28fe5c5b538519f7628134e08a6db9..5c67746ca448c9e89d98edb255917572919c3c8f 100644
+--- a/include/vulkan/vk_android_native_buffer.h
++++ b/include/vulkan/vk_android_native_buffer.h
+@@ -17,7 +17,7 @@
+  * system rather the build target.
+  */
+ 
+-#if defined(__ANDROID__) || defined(ANDROID)
++#if 0
+ 
+ #include <cutils/native_handle.h>
+ #if ANDROID_API_LEVEL < 28
+diff --git a/meson.build b/meson.build
+index 75bed3629e381d4db46af9db477a74975aa33ac8..7410f00fe7b5355e981efc1a0eafd618cc4f6c6a 100644
+--- a/meson.build
++++ b/meson.build
+@@ -2160,7 +2160,7 @@ if not with_platform_windows and not dep_elf.found()
+ endif
+ if dep_elf.found()
+   pre_args += '-DUSE_LIBELF'
+-elif with_gallium_radeonsi and with_gfx_compute
++elif with_gallium_radeonsi and with_gfx_compute and amd_with_llvm
+   error('Gallium driver radeonsi requires libelf')
+ elif with_nouveau_vk
+   error('NVK requires libelf')

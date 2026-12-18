@@ -1,0 +1,3514 @@
+diff --git a/src/compiler/glsl/bc_decoder.glsl b/src/compiler/glsl/bc_decoder.glsl
+new file mode 100644
+index 0000000000000000000000000000000000000000..ba39a05fc6d6dfc039315213df0835718c46d6aa
+--- /dev/null
++++ b/src/compiler/glsl/bc_decoder.glsl
+@@ -0,0 +1,1416 @@
++/*
++ * Copyright 2026 JimVulkan
++ * SPDX-License-Identifier: MIT
++ *
++ * GPU decoder/transcoder for BC4, BC5, BC6H and BC7, run once at upload.
++ * One invocation handles one 4x4 block; the dispatch in radv_meta_bc_decode.c
++ * is sized in blocks to match.
++ *
++ * The BC6H/BC7 and RGTC decode follows Mesa's CPU decoders, and its tables are generated from
++ * them; do not hand-edit:
++ *   src/util/format/texcompress_bptc_tmp.h  Copyright (C) 2014 Intel Corporation (MIT)
++ *   src/util/format/u_format_rgtc.c         Copyright (C) 2011 Red Hat Inc. (MIT)
++ */
++#version 460
++#extension GL_EXT_samplerless_texture_functions : require
++
++/* BC_OUT_EACBUF: the BC5 -> EAC_R11G11 transcode reading the blocks straight from the copy's source
++ * buffer (pc.src_va) instead of plane 0, so an upload is one pass. Used when the EAC plane shares
++ * plane 0's memory (radv_image.xclipse_bc_alias). */
++#if defined(BC_OUT_EACBUF)
++#define BC_OUT_EAC
++#define BC_SRC_BUFFER
++#extension GL_EXT_buffer_reference : require
++#extension GL_EXT_buffer_reference_uvec2 : require
++layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer BcSrcBlocks { uvec4 b[]; };
++#endif
++
++layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
++
++/* Compressed plane, one uint texel per 4x4 block: RG32_UINT for 8-byte blocks, RGBA32_UINT for
++ * 16-byte blocks. */
++/* BC_3D: the same for 3D images, whose depth slices take the place of the array layers. */
++#if defined(BC_3D)
++#define BC_TEXTURE utexture3D
++#define BC_UIMAGE  uimage3D
++#define BC_IMAGE   image3D
++#else
++#define BC_TEXTURE utexture2DArray
++#define BC_UIMAGE  uimage2DArray
++#define BC_IMAGE   image2DArray
++#endif
++
++layout(set = 0, binding = 0) uniform BC_TEXTURE s_blocks;
++
++#if defined(BC_OUT_U32X4) || defined(BC_OUT_EAC) || defined(BC_OUT_BC3) || defined(BC_OUT_ASTC)
++/* Transcode: the destination is a compressed image, one rgba32ui texel per 16-byte block.
++ *   BC_OUT_U32X4 -- BC4 -> BC3 byte shuffle
++ *   BC_OUT_EAC   -- BC5 -> EAC_R11G11 re-encode
++ *   BC_OUT_BC3   -- BC7 -> BC3 decode and re-encode
++ *   BC_OUT_ASTC  -- BC1/BC2/BC3 -> ASTC 4x4 repack, BC7 -> ASTC 4x4 decode and re-encode */
++layout(set = 0, binding = 1, rgba32ui) uniform writeonly BC_UIMAGE o_img;
++#elif defined(BC_OUT_EAC_R)
++/* BC4 -> EAC_R11: an 8-byte destination block, one rg32ui texel. */
++layout(set = 0, binding = 1, rg32ui) uniform writeonly BC_UIMAGE o_img;
++#elif defined(BC_OUT_SNORM8)
++layout(set = 0, binding = 1, rgba8_snorm) uniform writeonly BC_IMAGE o_img;
++#elif defined(BC_OUT_F16)
++layout(set = 0, binding = 1, rgba16f) uniform writeonly BC_IMAGE o_img;
++#else
++layout(set = 0, binding = 1, rgba8) uniform writeonly BC_IMAGE o_img;
++#endif
++
++/* Endpoint-spread histogram: hardware BC4 is exact when spread <= 32. Samples 1 in 64 blocks. */
++layout(set = 0, binding = 2, std430) buffer Hist { uint bucket[]; } hist;
++/* The histogram is the first 1024 dwords; the [BCCONTENT] ring follows in the same buffer. */
++#define BC_HASH_BASE 1024u
++
++#if defined(BC_OUT_EAC) || defined(BC_OUT_EAC_R)
++/* Per BC4 endpoint pair, the best EAC_R11 config: base<<8 | mult<<4 | table. Precomputed offline
++ * (eac_lut.h), exact for spread <= 32. Two 16-bit entries per uint. */
++layout(set = 0, binding = 3, std430) readonly buffer EacLut { uint pair[]; } eaclut;
++#endif
++
++#if defined(BC_TABLES_BUFFER)
++/* PanVK: the lookup tables below come from this buffer instead of constant arrays. Bifrost
++ * has no constant-data path, so every constant array indexed with a variable was copied to
++ * the stack of every thread, 10 KB per thread for BC7 -> ASTC. panvk_bc_tables_gen.py
++ * builds the buffer from the constant definitions, in this member order. */
++layout(set = 0, binding = 4, std430) readonly buffer BcTables {
++   uint bc_part2[64];
++   uint bc_part3[64];
++   int bc_anchor2[64];
++   int bc_anchor3b[64];
++   int bc_anchor3c[64];
++   int bc6_flags[18];
++   int bc6_npb[18];
++   int bc6_neb[18];
++   int bc6_nib[18];
++   int bc6_d0[18];
++   int bc6_d1[18];
++   int bc6_d2[18];
++   int bc6_foff[19];
++   uint bc6_fields[236];
++   int bc_weights[28];
++   int bc7_nsub[8];
++   int bc7_npb[8];
++   int bc7_rot[8];
++   int bc7_isel[8];
++   int bc7_cbits[8];
++   int bc7_abits[8];
++   int bc7_epb[8];
++   int bc7_spb[8];
++   int bc7_ib[8];
++   int bc7_ib2[8];
++   uint astc_trit_enc[61];
++   uint astc_q48_unq[12];
++   uint astc_q48_near[64];
++   uint astc_q128_near[64];
++};
++#endif
++
++layout(push_constant) uniform push_constants {
++   ivec3 offset;
++   int format;
++   int image_type;
++   /* Two scalars, not ivec2: ivec2 alignment would pad to offset 24 and break the packed layout. */
++   int extent_x;
++   int extent_y;
++   /* Ring slot for the [BCCONTENT] census; -1 disables. */
++   int hash_slot;
++   /* BC_SRC_BUFFER only: the source blocks, row and slice pitch in blocks. */
++   uvec2 src_va;
++   uint src_row_blocks;
++   uint src_slice_blocks;
++} pc;
++
++/* Keep in sync with enum vk_texcompress_bc_format. */
++#define BC_FMT_BC4_UNORM  0
++#define BC_FMT_BC4_SNORM  1
++#define BC_FMT_BC5_UNORM  2
++#define BC_FMT_BC5_SNORM  3
++#define BC_FMT_BC6H_UF16  4
++#define BC_FMT_BC6H_SF16  5
++#define BC_FMT_BC7        6
++/* Only the ASTC variant sees these: BC1-BC3 are transcoded only where nothing decodes them. */
++#define BC_FMT_BC1_RGB    7
++#define BC_FMT_BC1_RGBA   8
++#define BC_FMT_BC2        9
++#define BC_FMT_BC3        10
++
++#if !defined(BC_TABLES_BUFFER)
++const uint bc_part2[64] = uint[](0x50505050u, 0x40404040u, 0x54545454u, 0x54505040u, 0x50404000u, 0x55545450u, 0x55545040u, 0x54504000u, 0x50400000u, 0x55555450u, 0x55544000u, 0x54400000u, 0x55555440u, 0x55550000u, 0x55555500u, 0x55000000u, 0x55150100u, 0x00004054u, 0x15010000u, 0x00405054u, 0x00004050u, 0x15050100u, 0x05010000u, 0x40505054u, 0x00404050u, 0x05010100u, 0x14141414u, 0x05141450u, 0x01155440u, 0x00555500u, 0x15014054u, 0x05414150u, 0x44444444u, 0x55005500u, 0x11441144u, 0x05055050u, 0x05500550u, 0x11114444u, 0x41144114u, 0x44111144u, 0x15055054u, 0x01055040u, 0x05041050u, 0x05455150u, 0x14414114u, 0x50050550u, 0x41411414u, 0x00141400u, 0x00041504u, 0x00105410u, 0x10541000u, 0x04150400u, 0x50410514u, 0x41051450u, 0x05415014u, 0x14054150u, 0x41050514u, 0x41505014u, 0x40011554u, 0x54150140u, 0x50505500u, 0x00555050u, 0x15151010u, 0x54540404u);
++const uint bc_part3[64] = uint[](0xaa685050u, 0x6a5a5040u, 0x5a5a4200u, 0x5450a0a8u, 0xa5a50000u, 0xa0a05050u, 0x5555a0a0u, 0x5a5a5050u, 0xaa550000u, 0xaa555500u, 0xaaaa5500u, 0x90909090u, 0x94949494u, 0xa4a4a4a4u, 0xa9a59450u, 0x2a0a4250u, 0xa5945040u, 0x0a425054u, 0xa5a5a500u, 0x55a0a0a0u, 0xa8a85454u, 0x6a6a4040u, 0xa4a45000u, 0x1a1a0500u, 0x0050a4a4u, 0xaaa59090u, 0x14696914u, 0x69691400u, 0xa08585a0u, 0xaa821414u, 0x50a4a450u, 0x6a5a0200u, 0xa9a58000u, 0x5090a0a8u, 0xa8a09050u, 0x24242424u, 0x00aa5500u, 0x24924924u, 0x24499224u, 0x50a50a50u, 0x500aa550u, 0xaaaa4444u, 0x66660000u, 0xa5a0a5a0u, 0x50a050a0u, 0x69286928u, 0x44aaaa44u, 0x66666600u, 0xaa444444u, 0x54a854a8u, 0x95809580u, 0x96969600u, 0xa85454a8u, 0x80959580u, 0xaa141414u, 0x96960000u, 0xaaaa1414u, 0xa05050a0u, 0xa0a5a5a0u, 0x96000000u, 0x40804080u, 0xa9a8a9a8u, 0xaaaaaa44u, 0x2a4a5254u);
++const int bc_anchor2[64] = int[](15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 2, 8, 2, 2, 8, 8, 15, 2, 8, 2, 2, 8, 8, 2, 2, 15, 15, 6, 8, 2, 8, 15, 15, 2, 8, 2, 2, 2, 15, 15, 6, 6, 2, 6, 8, 15, 15, 2, 2, 15, 15, 15, 15, 15, 2, 2, 15);
++const int bc_anchor3b[64] = int[](3, 3, 15, 15, 8, 3, 15, 15, 8, 8, 6, 6, 6, 5, 3, 3, 3, 3, 8, 15, 3, 3, 6, 10, 5, 8, 8, 6, 8, 5, 15, 15, 8, 15, 3, 5, 6, 10, 8, 15, 15, 3, 15, 5, 15, 15, 15, 15, 3, 15, 5, 5, 5, 8, 5, 10, 5, 10, 8, 13, 15, 12, 3, 3);
++const int bc_anchor3c[64] = int[](15, 8, 8, 3, 15, 15, 3, 8, 15, 15, 15, 15, 15, 15, 15, 8, 15, 8, 15, 3, 15, 8, 15, 8, 3, 15, 6, 10, 15, 15, 10, 8, 15, 3, 15, 10, 10, 8, 9, 10, 6, 15, 8, 15, 3, 6, 6, 8, 15, 3, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 3, 15, 15, 8);
++#endif
++
++/* BC6H mode tables, generated from Mesa texcompress_bptc_tmp.h. Do not hand-edit. */
++#if !defined(BC_TABLES_BUFFER)
++const int bc6_flags[18] = int[](2, 2, 2, 0, 2, 2, 2, 2, 2, 2, 2, 1, 2, 1, 2, 1, 0, 1);
++const int bc6_npb[18] = int[](5, 5, 5, 0, 5, 0, 5, 0, 5, 0, 5, 0, 5, 0, 5, 0, 5, 0);
++const int bc6_neb[18] = int[](10, 7, 11, 10, 11, 11, 11, 12, 9, 16, 8, 0, 8, 0, 8, 0, 6, 0);
++const int bc6_nib[18] = int[](3, 3, 3, 4, 3, 4, 3, 4, 3, 4, 3, 0, 3, 0, 3, 0, 3, 0);
++const int bc6_d0[18] = int[](5, 6, 5, 10, 4, 9, 4, 8, 5, 4, 6, 0, 5, 0, 5, 0, 6, 0);
++const int bc6_d1[18] = int[](5, 6, 4, 10, 5, 9, 4, 8, 5, 4, 5, 0, 6, 0, 5, 0, 6, 0);
++const int bc6_d2[18] = int[](5, 6, 4, 10, 4, 9, 5, 8, 5, 4, 5, 0, 5, 0, 6, 0, 6, 0);
++const int bc6_foff[19] = int[](0, 19, 42, 60, 66, 86, 95, 115, 124, 143, 152, 171, 171, 192, 192, 213, 213, 236, 236);
++const uint bc6_fields[236] = uint[](326u, 330u, 331u, 2560u, 2564u, 2568u, 1281u, 327u, 1030u, 1285u, 267u, 1031u, 1289u, 283u, 1034u, 1282u, 299u, 1283u, 315u, 342u, 327u, 343u, 1792u, 267u, 283u, 330u, 1796u, 346u, 299u, 326u, 1800u, 315u, 347u, 331u, 1537u, 1030u, 1541u, 1031u, 1545u, 1034u, 1538u, 1539u, 2560u, 2564u, 2568u, 1281u, 416u, 1030u, 1029u, 420u, 267u, 1031u, 1033u, 424u, 283u, 1034u, 1282u, 299u, 1283u, 315u, 2560u, 2564u, 2568u, 2561u, 2565u, 2569u, 2560u, 2564u, 2568u, 1025u, 416u, 327u, 1030u, 1285u, 420u, 1031u, 1033u, 424u, 283u, 1034u, 1026u, 267u, 299u, 1027u, 326u, 315u, 2560u, 2564u, 2568u, 2305u, 416u, 2309u, 420u, 2313u, 424u, 2560u, 2564u, 2568u, 1025u, 416u, 330u, 1030u, 1029u, 420u, 267u, 1031u, 1289u, 424u, 1034u, 1026u, 283u, 299u, 1027u, 331u, 315u, 2560u, 2564u, 2568u, 2049u, 8864u, 2053u, 8868u, 2057u, 8872u, 2304u, 330u, 2308u, 326u, 2312u, 331u, 1281u, 327u, 1030u, 1285u, 267u, 1031u, 1289u, 283u, 1034u, 1282u, 299u, 1283u, 315u, 2560u, 2564u, 2568u, 1025u, 9888u, 1029u, 9892u, 1033u, 9896u, 2048u, 327u, 330u, 2052u, 299u, 326u, 2056u, 315u, 331u, 1537u, 1030u, 1285u, 267u, 1031u, 1289u, 283u, 1034u, 1538u, 1539u, 2048u, 267u, 330u, 2052u, 342u, 326u, 2056u, 343u, 331u, 1281u, 327u, 1030u, 1541u, 1031u, 1289u, 283u, 1034u, 1282u, 299u, 1283u, 315u, 2048u, 283u, 330u, 2052u, 346u, 326u, 2056u, 347u, 331u, 1281u, 327u, 1030u, 1285u, 267u, 1031u, 1545u, 1034u, 1282u, 299u, 1283u, 315u, 1536u, 327u, 267u, 283u, 330u, 1540u, 342u, 346u, 299u, 326u, 1544u, 343u, 315u, 347u, 331u, 1537u, 1030u, 1541u, 1031u, 1545u, 1034u, 1538u, 1539u);
++#endif
++
++/* ---------------------------------------------------------------- bit access */
++
++/* Extract n bits at offset `off` from a 128-bit block in constant time (a field spans <= 2 dwords).
++ * Guards: n <= 0 (bc7_npb[] is 0 for modes 4-6, 1u << 32 is undefined), s != 0 (shift by 32),
++ * w < 3 (blk[4] out of bounds). */
++uint bc_bits(uvec4 blk, int off, int n)
++{
++   if (n <= 0)
++      return 0u;
++
++   int w = off >> 5;
++   int s = off & 31;
++
++   uint v = blk[w] >> uint(s);
++   if (s != 0 && w < 3)
++      v |= blk[w + 1] << uint(32 - s);
++
++   return n >= 32 ? v : (v & ((1u << uint(n)) - 1u));
++}
++
++/* Buckets 0..5 = spread <=8, 9-16, 17-32, 33-64, 65-128, >128; 6 = total sampled;
++ * 7 = r0 > r1 (8-value) mode; 8 = 8-value mode and spread <= 32. */
++void bc_record_spread(uvec4 blk, int base_bit, int r0, int r1)
++{
++   int s = r0 > r1 ? r0 - r1 : r1 - r0;
++   int b = s <= 8 ? 0 : s <= 16 ? 1 : s <= 32 ? 2 : s <= 64 ? 3 : s <= 128 ? 4 : 5;
++   atomicAdd(hist.bucket[b], 1u);
++   atomicAdd(hist.bucket[6], 1u);
++   if (r0 > r1)
++      atomicAdd(hist.bucket[7], 1u);
++
++   /* Representable = every texel used lies on the endpoint line. The 6-value mode is only off the
++    * line when indices 6 or 7 (0.0 / 1.0) are used. */
++   bool offline = false;
++   if (r0 <= r1) {
++      for (int t = 0; t < 16; t++) {
++         uint idx = bc_bits(blk, base_bit + 16 + 3 * t, 3);
++         if (idx >= 6u) { offline = true; break; }
++      }
++   }
++   if (!offline && s <= 32)
++      atomicAdd(hist.bucket[8], 1u);
++   if (offline)
++      atomicAdd(hist.bucket[9], 1u);
++}
++
++/* BC5 census: do R and G span the same range? ASTC 4x4 dual-plane with CEM 0 could carry BC5, but
++ * both planes share one [L0, L1]. Reports the distribution, not a mean. */
++void bc_record_rg(int r0, int r1, int g0, int g1)
++{
++   /* Compare spans, not raw endpoints: BC4 stores them in either order. */
++   int rlo = min(r0, r1), rhi = max(r0, r1);
++   int glo = min(g0, g1), ghi = max(g0, g1);
++   int dlo = abs(rlo - glo), dhi = abs(rhi - ghi);
++   int d = max(dlo, dhi);
++
++   int b = d == 0 ? 0 : d <= 2 ? 1 : d <= 4 ? 2 : d <= 8 ? 3 : d <= 16 ? 4 : d <= 32 ? 5 : 6;
++   atomicAdd(hist.bucket[10 + b], 1u);
++   atomicAdd(hist.bucket[17], 1u);
++}
++
++
++#if defined(BC_OUT_EAC) || defined(BC_OUT_EAC_R)
++/* ---- BC5 -> EAC_R11G11 encoder ----
++ * Both are 16 bytes, two channels, 3-bit per-texel indices, so only the palette is re-encoded.
++ * Tables, value formula, field positions and texel order verified on hardware. */
++const int bc_eac_mod[128] = int[128](
++   -3, -6,  -9, -15, 2, 5, 8, 14,   -3, -7, -10, -13, 2, 6, 9, 12,
++   -2, -5,  -8, -13, 1, 4, 7, 12,   -2, -4,  -6, -13, 1, 3, 5, 12,
++   -3, -6,  -8, -12, 2, 5, 7, 11,   -3, -7,  -9, -11, 2, 6, 8, 10,
++   -4, -7,  -8, -11, 3, 6, 7, 10,   -3, -5,  -8, -11, 2, 4, 7, 10,
++   -2, -6,  -8, -10, 1, 5, 7,  9,   -2, -5,  -8, -10, 1, 4, 7,  9,
++   -2, -4,  -8, -10, 1, 3, 7,  9,   -2, -5,  -7, -10, 1, 4, 6,  9,
++   -3, -4,  -7, -10, 2, 3, 6,  9,   -1, -2,  -3, -10, 0, 1, 2,  9,
++   -4, -6,  -8,  -9, 3, 5, 7,  8,   -3, -5,  -7,  -9, 2, 4, 6,  8);
++
++/* One BC4 palette entry, per the format definition. */
++int bc_eac_bc4val(int i, int e0, int e1)
++{
++   if (i == 0) return e0;
++   if (i == 1) return e1;
++   if (e0 > e1) return ((8 - i) * e0 + (i - 1) * e1) / 7;
++   if (i == 6) return 0;
++   if (i == 7) return 255;
++   return ((6 - i) * e0 + (i - 1) * e1) / 5;
++}
++
++/* Place a 3-bit index at bit p of the 64-bit EAC word (hiW = bits 63..32, loW = 31..0).
++ * p = 30 and 31 straddle both halves. */
++void bc_eac_put3(inout uint hiW, inout uint loW, int p, uint v)
++{
++   if (p >= 32)      hiW |= v << uint(p - 32);
++   else if (p <= 29) loW |= v << uint(p);
++   else            { loW |= v << uint(p); hiW |= v >> uint(32 - p); }
++}
++
++/* Encode one 8-byte BC4 channel block into one 8-byte EAC_R11 block.
++ * `half01` is the channel's two source uints; returns the EAC block in MEMORY order. */
++uvec2 bc_eac_encode(uvec2 half01)
++{
++   const int e0 = int(half01.x & 0xffu);
++   const int e1 = int((half01.x >> 8) & 0xffu);
++
++   /* Two configs per endpoint pair. In the 6-value mode indices 6/7 (0.0, 1.0) are off the line;
++    * if the block uses them, take the config fitted to all eight entries. */
++   bool uses_offline = false;
++   if (e0 <= e1) {
++      for (int t = 0; t < 16; t++)
++         if (bc_bits(uvec4(half01, 0u, 0u), 16 + 3 * t, 3) >= 6u) { uses_offline = true; break; }
++   }
++   const uint li = uint(e0 * 256 + e1);
++   const uint word = eaclut.pair[li];
++   const uint cfg = uses_offline ? (word >> 16u) : (word & 0xffffu);
++   const int base_cw = int(cfg >> 8u);
++   const int mult    = int((cfg >> 4u) & 0xfu);
++   const int tab     = int(cfg & 0xfu);
++
++   /* Nearest EAC index for each of the 8 BC4 entries, looked up by (e0, e1, uses_offline).
++    * Packed 3 bits per entry to avoid a dynamically indexed local array. */
++   const uint rw = eaclut.pair[65536u + li * 2u + (uses_offline ? 1u : 0u)];
++
++   /* Texel order: EAC slot j is texel (j/4, j%4), column-major; BC4 texel t is (t%4, t/4).
++    * So texel t goes to slot (t%4)*4 + t/4. */
++   uint hiW = (uint(base_cw) << 24) | (uint(mult) << 20) | (uint(tab) << 16);
++   uint loW = 0u;
++   for (int t = 0; t < 16; t++) {
++      const uint bi = bc_bits(uvec4(half01, 0u, 0u), 16 + 3 * t, 3);
++      const int j = (t % 4) * 4 + (t / 4);
++      bc_eac_put3(hiW, loW, 45 - 3 * j, (rw >> (3u * bi)) & 7u);
++   }
++
++   /* The 64-bit word is big-endian and the image is read as little-endian uints: byte-reverse. */
++   return uvec2(((hiW & 0xffu) << 24) | ((hiW & 0xff00u) << 8) | ((hiW >> 8) & 0xff00u) | (hiW >> 24),
++                ((loW & 0xffu) << 24) | ((loW & 0xff00u) << 8) | ((loW >> 8) & 0xff00u) | (loW >> 24));
++}
++#endif
++
++int bc_sign_extend(int v, int bits)
++{
++   int m = 1 << (bits - 1);
++   return (v ^ m) - m;
++}
++
++/* The three weight tables in one array (2-bit at 0, 3-bit at 4, 4-bit at 12): one dynamic index
++ * instead of three. */
++#if !defined(BC_TABLES_BUFFER)
++const int bc_weights[28] = int[](
++   0, 21, 43, 64,                                                          /* 2-bit */
++   0, 9, 18, 27, 37, 46, 55, 64,                                           /* 3-bit */
++   0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64);           /* 4-bit */
++#endif
++
++int bc_interpolate(int a, int b, int index, int index_bits)
++{
++   int w = bc_weights[(index_bits == 2 ? 0 : (index_bits == 3 ? 4 : 12)) + index];
++   return (a * (64 - w) + b * w + 32) >> 6;
++}
++
++#if defined(BC_OUT_UNORM8) || defined(BC_OUT_BC3) || defined(BC_OUT_ASTC)
++/* The decoded BC7 block, RGBA8 per texel, four texels per vector. Mali keeps any array of more
++ * than 8 entries on the stack of every thread (768 threads per core on the G76), so no 16-texel
++ * array: bc7_decode_block() fills this, the encoders read it back. */
++uvec4 bc_px[4];
++
++ivec4 bc_px_get(int t)
++{
++   const uint p = bc_px[t >> 2][t & 3];
++   return ivec4(int(p & 0xffu), int((p >> 8) & 0xffu), int((p >> 16) & 0xffu), int(p >> 24));
++}
++#endif
++
++#if defined(BC_OUT_BC3)
++/* ---- BC7 -> BC3 (DXT5) encoder ----
++ * No table search: both halves are a line between the block's extremes and indices are a
++ * projection, O(1) per texel. Costs 2-bit colour indices and RGB565 endpoints (gradient banding).
++ * BC1 mode depends on endpoint order: c0 > c1 is 4-colour opaque, c0 <= c1 makes index 3
++ * transparent. Endpoint order is handled explicitly below. */
++
++/* Level along the line (0 = c1, 3 = c0) -> BC1 index. BC1 palette order is c0, c1, interpolants. */
++const int bc_dxt_cidx[4] = int[](1, 3, 2, 0);
++
++void bc_dxt_put(inout uint hiW, inout uint loW, int off, int n, uint v)
++{
++   for (int i = 0; i < n; i++)
++      if ((v & (1u << uint(i))) != 0u) {
++         int b = off + i;
++         if (b >= 32) hiW |= 1u << uint(b - 32);
++         else         loW |= 1u << uint(b);
++      }
++}
++
++uvec4 bc_bc3_encode()
++{
++   /* ---- alpha half: a BC4 block. Endpoints are the extremes; 8 levels, 3-bit indices. ---- */
++   int amin = 255, amax = 0;
++   for (int t = 0; t < 16; t++) {
++      amin = min(amin, bc_px_get(t).a);
++      amax = max(amax, bc_px_get(t).a);
++   }
++   uint ahi = 0u, alo = 0u;
++   bc_dxt_put(ahi, alo, 0, 8, uint(amax));   /* alpha0 > alpha1 selects the 8-value mode */
++   bc_dxt_put(ahi, alo, 8, 8, uint(amin));
++   if (amax > amin) {
++      const int rng = amax - amin;
++      for (int t = 0; t < 16; t++) {
++         /* Index 0 = a0, 1 = a1, 2..7 interpolate down from a0, so level q maps to 8-q. */
++         const int q = clamp(((bc_px_get(t).a - amin) * 7 + rng / 2) / rng, 0, 7);
++         const int idx = (q == 7) ? 0 : ((q == 0) ? 1 : (8 - q));
++         bc_dxt_put(ahi, alo, 16 + 3 * t, 3, uint(idx));
++      }
++   }
++   /* amax == amin leaves every index 0, which decodes to alpha0 in either mode. */
++
++   /* ---- colour half: a BC1 block. ---- */
++   ivec3 lo = ivec3(255), hi = ivec3(0);
++   for (int t = 0; t < 16; t++) {
++      lo = min(lo, bc_px_get(t).rgb);
++      hi = max(hi, bc_px_get(t).rgb);
++   }
++   /* Inset the bounding box by 1/16 of its extent (standard fast-DXT refinement). */
++   const ivec3 ins = (hi - lo) / 16;
++   vec3 f0 = vec3(hi - ins);
++   vec3 f1 = vec3(lo + ins);
++
++   /* Refine the box diagonal, which misses two-cluster blocks (BC7 mode 7): assign indices, solve
++    * least-squares endpoints per channel with weights u in {0, 1/3, 2/3, 1}, then re-assign:
++    *      [ S(1-u)^2   S(1-u)u ] [E1]   [ S(1-u)c ]
++    *      [ S(1-u)u    S u^2   ] [E0] = [ S u c   ]
++    * Two iterations (85.9% -> 90.2% -> 90.5% of texels within 10 LSB). */
++   for (int pass = 0; pass < 2; pass++) {
++      const ivec3 pq0 = ivec3(int(f0.r) >> 3, int(f0.g) >> 2, int(f0.b) >> 3);
++      const ivec3 pq1 = ivec3(int(f1.r) >> 3, int(f1.g) >> 2, int(f1.b) >> 3);
++      const ivec3 pd0 = ivec3((pq0.r << 3) | (pq0.r >> 2), (pq0.g << 2) | (pq0.g >> 4), (pq0.b << 3) | (pq0.b >> 2));
++      const ivec3 pd1 = ivec3((pq1.r << 3) | (pq1.r >> 2), (pq1.g << 2) | (pq1.g >> 4), (pq1.b << 3) | (pq1.b >> 2));
++      const ivec3 pdir = pd0 - pd1;
++      const int pden = pdir.r * pdir.r + pdir.g * pdir.g + pdir.b * pdir.b;
++      if (pden <= 0)
++         break;
++
++      float A = 0.0, B = 0.0, C = 0.0;
++      vec3 P = vec3(0.0), Q = vec3(0.0);
++      for (int t = 0; t < 16; t++) {
++         const ivec3 wt = bc_px_get(t).rgb;
++         const ivec3 rel = wt - pd1;
++         const int num = clamp(rel.r * pdir.r + rel.g * pdir.g + rel.b * pdir.b, 0, pden);
++         const float u = float(clamp((num * 3 + pden / 2) / pden, 0, 3)) / 3.0;
++         const float v = 1.0 - u;
++         A += v * v; B += v * u; C += u * u;
++         P += v * vec3(wt); Q += u * vec3(wt);
++      }
++      const float det = A * C - B * B;
++      if (abs(det) < 1e-4)
++         break;                         /* every texel took the same index: nothing to solve */
++      f1 = clamp((C * P - B * Q) / det, vec3(0.0), vec3(255.0));
++      f0 = clamp((A * Q - B * P) / det, vec3(0.0), vec3(255.0));
++   }
++
++   ivec3 q0 = ivec3(int(f0.r) >> 3, int(f0.g) >> 2, int(f0.b) >> 3);
++   ivec3 q1 = ivec3(int(f1.r) >> 3, int(f1.g) >> 2, int(f1.b) >> 3);
++   uint p0 = uint((q0.r << 11) | (q0.g << 5) | q0.b);
++   uint p1 = uint((q1.r << 11) | (q1.g << 5) | q1.b);
++   if (p0 < p1) {                       /* keep c0 > c1: see the punch-through trap above */
++      const uint pt = p0; p0 = p1; p1 = pt;
++      const ivec3 qt = q0; q0 = q1; q1 = qt;
++   }
++
++   /* Dequantise exactly as the texture unit will, replicating high bits into the low ones. */
++   const ivec3 d0 = ivec3((q0.r << 3) | (q0.r >> 2), (q0.g << 2) | (q0.g >> 4), (q0.b << 3) | (q0.b >> 2));
++   const ivec3 d1 = ivec3((q1.r << 3) | (q1.r >> 2), (q1.g << 2) | (q1.g >> 4), (q1.b << 3) | (q1.b >> 2));
++
++   const ivec3 dir = d0 - d1;
++   const int den = dir.r * dir.r + dir.g * dir.g + dir.b * dir.b;
++   uint cidx = 0u;
++   if (den > 0) {
++      for (int t = 0; t < 16; t++) {
++         const ivec3 rel = bc_px_get(t).rgb - d1;
++         const int num = clamp(rel.r * dir.r + rel.g * dir.g + rel.b * dir.b, 0, den);
++         const int q = clamp((num * 3 + den / 2) / den, 0, 3);
++         cidx |= uint(bc_dxt_cidx[q]) << uint(2 * t);
++      }
++   }
++   /* den == 0: endpoints quantised equal; index 0 is still that colour in 3-colour mode. */
++
++   /* BC3 is little-endian throughout -- no byte reversal, unlike the EAC carrier. */
++   return uvec4(alo, ahi, p0 | (p1 << 16), cidx);
++}
++#endif
++
++bool bc_is_anchor(int n_subsets, int part, int texel)
++{
++   if (texel == 0)
++      return true;
++   if (n_subsets == 2)
++      return bc_anchor2[part] == texel;
++   if (n_subsets == 3)
++      return bc_anchor3b[part] == texel || bc_anchor3c[part] == texel;
++   return false;
++}
++
++int bc_anchors_before(int n_subsets, int part, int texel)
++{
++   if (texel == 0)
++      return 0;
++   int count = 1;
++   if (n_subsets == 2) {
++      if (texel > bc_anchor2[part])
++         count++;
++   } else if (n_subsets == 3) {
++      if (texel > bc_anchor3b[part])
++         count++;
++      if (texel > bc_anchor3c[part])
++         count++;
++   }
++   return count;
++}
++
++/* ------------------------------------------------------------ BC4 / BC5 (RGTC) */
++
++/* One RGTC channel of a whole 4x4 block. The palette is built once; only the index is per texel.
++ * Palette expressions keep the original order, so float results are bit-exact. */
++void bc_rgtc_block(uvec4 blk, int base_bit, bool is_signed, out float out_vals[16])
++{
++   uint r0 = bc_bits(blk, base_bit, 8);
++   uint r1 = bc_bits(blk, base_bit + 8, 8);
++
++   float e0, e1;
++   bool eight;
++   if (is_signed) {
++      int s0 = bc_sign_extend(int(r0), 8);
++      int s1 = bc_sign_extend(int(r1), 8);
++      if (s0 == -128) s0 = -127;
++      if (s1 == -128) s1 = -127;
++      e0 = float(s0) / 127.0;
++      e1 = float(s1) / 127.0;
++      eight = s0 > s1;
++   } else {
++      e0 = float(r0) / 255.0;
++      e1 = float(r1) / 255.0;
++      eight = r0 > r1;
++   }
++
++   float pal[8];
++   pal[0] = e0;
++   pal[1] = e1;
++   if (eight) {
++      for (int i = 2; i < 8; i++)
++         pal[i] = mix(e0, e1, float(uint(i) - 1u) / 7.0);
++   } else {
++      for (int i = 2; i < 6; i++)
++         pal[i] = mix(e0, e1, float(uint(i) - 1u) / 5.0);
++      pal[6] = is_signed ? -1.0 : 0.0;
++      pal[7] = 1.0;
++   }
++
++   /* Per texel: one bit extract and one palette read. base_bit is not mutated. */
++   for (int texel = 0; texel < 16; texel++)
++      out_vals[texel] = pal[bc_bits(blk, base_bit + 16 + 3 * texel, 3)];
++}
++
++/* ------------------------------------------------------------------- BC7 */
++
++/* Per-mode parameters (Mesa's bptc_unorm_modes). */
++#if !defined(BC_TABLES_BUFFER)
++const int bc7_nsub[8]  = int[](3, 2, 3, 2, 1, 1, 1, 2);
++const int bc7_npb[8]   = int[](4, 6, 6, 6, 0, 0, 0, 6);
++const int bc7_rot[8]   = int[](0, 0, 0, 0, 1, 1, 0, 0);
++const int bc7_isel[8]  = int[](0, 0, 0, 0, 1, 0, 0, 0);
++const int bc7_cbits[8] = int[](4, 6, 5, 7, 5, 7, 7, 5);
++const int bc7_abits[8] = int[](0, 0, 0, 0, 6, 8, 7, 5);
++const int bc7_epb[8]   = int[](1, 0, 0, 1, 0, 0, 1, 1);
++const int bc7_spb[8]   = int[](0, 1, 0, 0, 0, 0, 0, 0);
++const int bc7_ib[8]    = int[](3, 3, 2, 2, 2, 2, 4, 2);
++const int bc7_ib2[8]   = int[](0, 0, 0, 0, 3, 2, 0, 0);
++#endif
++
++/* BC7 census: which modes and partitions does content use? BC7 weights equal ASTC's, but only
++ * 30/64 two-subset and 11/64 three-subset partitions are reproducible in ASTC.
++ * Modes 4/5/6 are single-subset. */
++const uint bc7_ok2_lo = 0x27feffffu, bc7_ok2_hi = 0x00100003u;   /* the 30 reproducible 2-subset */
++const uint bc7_ok3_lo = 0x00103f10u, bc7_ok3_hi = 0x02000018u;   /* the 11 reproducible 3-subset */
++
++void bc_record_bc7(uvec4 blk)
++{
++   /* Mode is a unary prefix: the position of the lowest set bit. */
++   int mode = -1;
++   for (int m = 0; m < 8; m++)
++      if ((blk.x & (1u << uint(m))) != 0u) { mode = m; break; }
++   if (mode < 0)
++      return;                                   /* reserved encoding */
++
++   atomicAdd(hist.bucket[18 + mode], 1u);
++   atomicAdd(hist.bucket[30], 1u);
++
++   const int nsub = bc7_nsub[mode];
++   if (nsub == 1)
++      return;                                   /* modes 4/5/6 -- no partition to match */
++
++   const int part = int(bc_bits(blk, mode + 1, bc7_npb[mode]));
++   const uint lo = nsub == 2 ? bc7_ok2_lo : bc7_ok3_lo;
++   const uint hi = nsub == 2 ? bc7_ok2_hi : bc7_ok3_hi;
++   const bool ok = part < 32 ? (lo & (1u << uint(part))) != 0u
++                             : (hi & (1u << uint(part - 32))) != 0u;
++
++   atomicAdd(hist.bucket[(nsub == 2 ? 26 : 28) + (ok ? 0 : 1)], 1u);
++}
++
++
++int bc_expand(int v, int bits)
++{
++   return (v << (8 - bits)) | (v >> (2 * bits - 8));
++}
++
++/* Decode a whole 4x4 BC7 block: header parsed once, per-texel tail unchanged (bit-exact).
++ * Guarded out of variants that cannot reach BC7, to cut pipeline compile time. */
++#if defined(BC_OUT_UNORM8) || defined(BC_OUT_BC3) || defined(BC_OUT_ASTC)
++void bc7_decode_block(uvec4 blk)
++{
++   int mode = -1;
++   for (int i = 0; i < 8; i++) {
++      if (bc_bits(blk, i, 1) != 0u) { mode = i; break; }
++   }
++   if (mode < 0)
++      { bc_px = uvec4[4](uvec4(0u), uvec4(0u), uvec4(0u), uvec4(0u)); return; }  /* reserved */
++
++   int bit = mode + 1;
++   int nsub = bc7_nsub[mode];
++   int part = int(bc_bits(blk, bit, bc7_npb[mode]));
++   bit += bc7_npb[mode];
++
++   uint subsets = nsub == 2 ? bc_part2[part] : (nsub == 3 ? bc_part3[part] : 0u);
++
++   int rotation = 0;
++   if (bc7_rot[mode] != 0) { rotation = int(bc_bits(blk, bit, 2)); bit += 2; }
++   int isel = 0;
++   if (bc7_isel[mode] != 0) { isel = int(bc_bits(blk, bit, 1)); bit += 1; }
++
++   ivec4 ep[6];
++   int cbits = bc7_cbits[mode];
++   int abits = bc7_abits[mode];
++
++   for (int c = 0; c < 3; c++)
++      for (int s = 0; s < nsub; s++)
++         for (int e = 0; e < 2; e++) {
++            ep[s * 2 + e][c] = int(bc_bits(blk, bit, cbits));
++            bit += cbits;
++         }
++
++   int ncomp = 3;
++   if (abits > 0) {
++      for (int s = 0; s < nsub; s++)
++         for (int e = 0; e < 2; e++) {
++            ep[s * 2 + e][3] = int(bc_bits(blk, bit, abits));
++            bit += abits;
++         }
++      ncomp = 4;
++   } else {
++      for (int s = 0; s < nsub; s++)
++         for (int e = 0; e < 2; e++)
++            ep[s * 2 + e][3] = 255;
++   }
++
++   if (bc7_epb[mode] != 0) {
++      for (int s = 0; s < nsub; s++)
++         for (int e = 0; e < 2; e++) {
++            int p = int(bc_bits(blk, bit, 1));
++            bit += 1;
++            for (int c = 0; c < ncomp; c++)
++               ep[s * 2 + e][c] = (ep[s * 2 + e][c] << 1) | p;
++         }
++   } else if (bc7_spb[mode] != 0) {
++      for (int s = 0; s < nsub; s++) {
++         int p = int(bc_bits(blk, bit, 1));
++         bit += 1;
++         for (int e = 0; e < 2; e++)
++            for (int c = 0; c < ncomp; c++)
++               ep[s * 2 + e][c] = (ep[s * 2 + e][c] << 1) | p;
++      }
++   }
++
++   int extra = bc7_epb[mode] + bc7_spb[mode];
++   for (int s = 0; s < nsub; s++)
++      for (int e = 0; e < 2; e++) {
++         for (int c = 0; c < 3; c++)
++            ep[s * 2 + e][c] = bc_expand(ep[s * 2 + e][c], cbits + extra);
++         if (abits > 0)
++            ep[s * 2 + e][3] = bc_expand(ep[s * 2 + e][3], abits + extra);
++      }
++
++   /* Per texel. `bit` is the block-constant base of the index data: do not mutate it here. */
++   const int ib = bc7_ib[mode];
++   const int ib2 = bc7_ib2[mode];
++   const int bit_base = bit;
++   for (int texel = 0; texel < 16; texel++) {
++      int anchors = bc_anchors_before(nsub, part, texel);
++
++      int sec_bit = bit_base + 16 * ib - nsub + ib2 * texel - anchors;
++      int tbit = bit_base + ib * texel - anchors;
++
++      int sub = int((subsets >> (texel * 2)) & 3u);
++      bool anchor = bc_is_anchor(nsub, part, texel);
++
++      int idx0 = int(bc_bits(blk, tbit, ib - (anchor ? 1 : 0)));
++      int idx1 = 0;
++      if (ib2 != 0)
++         idx1 = int(bc_bits(blk, sec_bit, ib2 - (anchor ? 1 : 0)));
++
++      int cidx = isel != 0 ? idx1 : idx0;
++      int cib = isel != 0 ? ib2 : ib;
++
++      /* Select the subset's endpoints once, so the component loop indexes a plain ivec4. */
++      ivec4 epa = ep[sub * 2];
++      ivec4 epb = ep[sub * 2 + 1];
++
++      ivec4 res;
++      for (int c = 0; c < 3; c++)
++         res[c] = bc_interpolate(epa[c], epb[c], cidx, cib);
++
++      int aidx, aib;
++      if (ib2 != 0 && isel == 0) {
++         aidx = idx1;
++         aib = ib2;
++      } else {
++         aidx = idx0;
++         aib = ib;
++      }
++      res[3] = bc_interpolate(epa[3], epb[3], aidx, aib);
++
++      if (rotation != 0) {
++         int t = res[rotation - 1];
++         res[rotation - 1] = res[3];
++         res[3] = t;
++      }
++
++      bc_px[texel >> 2][texel & 3] =
++         uint(res.r) | (uint(res.g) << 8) | (uint(res.b) << 16) | (uint(res.a) << 24);
++   }
++}
++#endif
++
++/* ------------------------------------------------------------------ BC6H */
++
++int bc6_unq_unsigned(int v, int bits)
++{
++   if (bits >= 15) return v;
++   if (v == 0) return 0;
++   if (v == (1 << bits) - 1) return 0xffff;
++   return ((v << 15) + 0x4000) >> (bits - 1);
++}
++
++int bc6_unq_signed(int v, int bits)
++{
++   if (bits >= 16) return v;
++   if (v == 0) return 0;
++   bool neg = v < 0;
++   if (neg) v = -v;
++   if (v >= (1 << (bits - 1)) - 1)
++      v = 0x7fff;
++   else
++      v = ((v << 15) + 0x4000) >> (bits - 1);
++   return neg ? -v : v;
++}
++
++/* Decode a whole 4x4 BC6H block: mode, field walk, delta expansion and unquantisation run once.
++ * Only reachable as BC_OUT_F16; guarded out of other variants. */
++#if defined(BC_OUT_F16)
++/* Texel t of the block at c0, unless it is outside the image (the last block of a row or column
++ * of an image whose size is not a multiple of 4). */
++void bc_store_texel(ivec3 c0, int bx, int by, int t, vec4 v)
++{
++   const int lx = t & 3, ly = t >> 2;
++   if (bx * 4 + lx < pc.extent_x && by * 4 + ly < pc.extent_y)
++      imageStore(o_img, ivec3(c0.x + lx, c0.y + ly, c0.z), v);
++}
++
++/* Stored texel by texel: a 16-texel array would be on the stack on Mali. */
++void bc6h_decode_store(uvec4 blk, bool is_signed, ivec3 c0, int bx, int by)
++{
++   int mode, bit;
++   if (bc_bits(blk, 1, 1) != 0u) {
++      /* Mesa: mode = (((block[0] >> 1) & 0xe) | (block[0] & 1)) + 2 */
++      mode = int(((bc_bits(blk, 0, 8) >> 1) & 0xeu) | bc_bits(blk, 0, 1)) + 2;
++      bit = 5;
++   } else {
++      mode = int(bc_bits(blk, 0, 2));
++      bit = 2;
++   }
++
++   if ((bc6_flags[mode] & 1) != 0)   /* reserved mode */
++      { for (int t = 0; t < 16; t++) bc_store_texel(c0, bx, by, t, vec4(0.0, 0.0, 0.0, 1.0)); return; }
++
++   int neb = bc6_neb[mode];
++   int nib = bc6_nib[mode];
++   int npb = bc6_npb[mode];
++   int nend = npb != 0 ? 4 : 2;
++
++   ivec4 ep[4];
++   for (int e = 0; e < 4; e++)
++      ep[e] = ivec4(0);
++
++   for (int f = bc6_foff[mode]; f < bc6_foff[mode + 1]; f++) {
++      uint fd = bc6_fields[f];
++      int fep = int(fd & 3u);
++      int fc = int((fd >> 2) & 3u);
++      int foff = int((fd >> 4) & 15u);
++      int fnb = int((fd >> 8) & 31u);
++      bool rev = ((fd >> 13) & 1u) != 0u;
++
++      int v = int(bc_bits(blk, bit, fnb));
++      bit += fnb;
++
++      if (rev) {
++         /* Reverse the low fnb bits of v and deposit them at foff. fnb > 0 guards a shift by 32. */
++         if (fnb > 0)
++            ep[fep][fc] |= int((bitfieldReverse(uint(v)) >> uint(32 - fnb)) << uint(foff));
++      } else {
++         ep[fep][fc] |= v << foff;
++      }
++   }
++
++   if ((bc6_flags[mode] & 2) != 0) {   /* endpoints are deltas from endpoint 0 */
++      int d[3] = int[](bc6_d0[mode], bc6_d1[mode], bc6_d2[mode]);
++      for (int e = 1; e < nend; e++)
++         for (int c = 0; c < 3; c++) {
++            int v = bc_sign_extend(ep[e][c], d[c]);
++            ep[e][c] = (ep[0][c] + v) & ((1 << neb) - 1);
++         }
++   }
++
++   for (int e = 0; e < nend; e++)
++      for (int c = 0; c < 3; c++) {
++         if (is_signed)
++            ep[e][c] = bc6_unq_signed(bc_sign_extend(ep[e][c], neb), neb);
++         else
++            ep[e][c] = bc6_unq_unsigned(ep[e][c], neb);
++      }
++
++   int part = 0;
++   int nsub = 1;
++   uint subsets = 0u;
++   if (npb != 0) {
++      part = int(bc_bits(blk, bit, npb));
++      bit += npb;
++      subsets = bc_part2[part];
++      nsub = 2;
++   }
++
++   /* Per texel. `bit` is the block-constant base of the index data: do not mutate it here. */
++   const int bit_base = bit;
++   for (int texel = 0; texel < 16; texel++) {
++      int anchors = bc_anchors_before(nsub, part, texel);
++      int tbit = bit_base + nib * texel - anchors;
++
++      int sub = int((subsets >> (texel * 2)) & 3u);
++      int index = int(bc_bits(blk, tbit, nib - (bc_is_anchor(nsub, part, texel) ? 1 : 0)));
++
++      ivec4 epa = ep[sub * 2];
++      ivec4 epb = ep[sub * 2 + 1];
++
++      vec4 res = vec4(0.0, 0.0, 0.0, 1.0);
++      for (int c = 0; c < 3; c++) {
++         int v = bc_interpolate(epa[c], epb[c], index, nib);
++         if (is_signed)
++            v = v < 0 ? int(uint(-v * 31 / 32) | 0x8000u) : (v * 31 / 32);
++         else
++            v = v * 31 / 64;
++         res[c] = unpackHalf2x16(uint(v) & 0xffffu).x;
++      }
++      bc_store_texel(c0, bx, by, texel, res);
++   }
++}
++#endif
++
++#if defined(BC_OUT_ASTC)
++/* ---- BC1/BC2/BC3/BC7 -> ASTC 4x4, for texture units without any BC decoder ----------------------
++ *
++ * The Exynos 9820's Mali-G76 decodes no BC format at all; ASTC and EAC it does. The C reference of
++ * everything below, and the check that the texture unit decodes each block mode exactly as
++ * modelled, are probe/mali/astc_bc.h and astcmode.c. Measured there on real RE7 blocks: BC1 within
++ * 2 LSB everywhere, BC2/BC3 colour within 4 LSB and alpha 94% within 10, BC7 colour 85.8% within 10.
++ *
++ * Block modes (4x4 weight grid):  0x042 single plane, 4 weight levels   0x051 single, 3 levels
++ *                                 0x053 single, 8 levels                0x442 dual, 4 levels
++ *                                 0x451 dual, 3 levels
++ * Layout: mode bits 0-10, one partition, CEM at 13-16, the endpoint ISE from bit 17 upward, the
++ * weight ISE from bit 127 downward (bit-reversed stream), CCS just below it for dual plane, and
++ * dual-plane weights interleaved plane 0 / plane 1 per texel. Endpoint order r0 r1 g0 g1 b0 b1 a0 a1.
++ * Endpoint ranges used: 256 (8 plain bits), 128 (7 bits), 48 (a trit and 4 bits). Direct modes
++ * swap (with blue contraction) when e1 sums lower than e0, so the pairs are ordered to prevent it. */
++/* Generated by probe/mali/astc_tables.py from the ASTC spec procedures. Bytes, four per uint. */
++#if !defined(BC_TABLES_BUFFER)
++const uint astc_trit_enc[61] = uint[](0x04020100u, 0x09080605u, 0x1211100au, 0x18161514u, 0x07031a19u, 0x1b17130bu, 0x200e0d0cu, 0x25242221u, 0x2a292826u, 0x34323130u, 0x39383635u, 0x2b27233au, 0x2c3b3733u, 0x41402e2du, 0x46454442u, 0x504a4948u, 0x55545251u, 0x5a595856u, 0x534b4743u, 0x4d4c5b57u, 0x8281804eu, 0x88868584u, 0x91908a89u, 0x96959492u, 0x839a9998u, 0x97938b87u, 0x8e8d8c9bu, 0xa4a2a1a0u, 0xa9a8a6a5u, 0xb2b1b0aau, 0xb8b6b5b4u, 0xa7a3bab9u, 0xbbb7b3abu, 0xc0aeadacu, 0xc5c4c2c1u, 0xcac9c8c6u, 0xd4d2d1d0u, 0xd9d8d6d5u, 0xcbc7c3dau, 0xccdbd7d3u, 0x6160cecdu, 0x66656462u, 0x706a6968u, 0x75747271u, 0x7a797876u, 0x736b6763u, 0x6d6c7b77u, 0xe2e1e06eu, 0xe8e6e5e4u, 0xf1f0eae9u, 0xf6f5f4f2u, 0xe3faf9f8u, 0xf7f3ebe7u, 0xeeedecfbu, 0x3c1e1d1cu, 0x5d5c3e3du, 0x9e9d9c5eu, 0xdcbebdbcu, 0x3f1fdeddu, 0xdfbf9f5fu, 0x007e7d7cu);
++const uint astc_q48_unq[12] = uint[](0xef10ff00u, 0xcf30df20u, 0xae51be41u, 0x8e719e61u, 0xea15fa05u, 0xc936d926u, 0xa956b946u, 0x88779867u, 0xe41bf40bu, 0xc43bd42bu, 0xa35cb34cu, 0x837c936cu);
++const uint astc_q48_near[64] = uint[](0x10000000u, 0x10101010u, 0x20202010u, 0x02022020u, 0x12020202u, 0x12121212u, 0x22222212u, 0x04042222u, 0x04040404u, 0x14141414u, 0x24242414u, 0x06062424u, 0x06060606u, 0x16161616u, 0x26262616u, 0x08082626u, 0x08080808u, 0x18181818u, 0x28281818u, 0x0a282828u, 0x0a0a0a0au, 0x1a1a1a1au, 0x2a2a1a1au, 0x0c2a2a2au, 0x0c0c0c0cu, 0x1c1c1c0cu, 0x2c2c1c1cu, 0x0e2c2c2cu, 0x0e0e0e0eu, 0x1e1e1e0eu, 0x2e2e1e1eu, 0x2e2e2e2eu, 0x2f2f2f2fu, 0x1f1f2f2fu, 0x0f1f1f1fu, 0x0f0f0f0fu, 0x2d2d2d0fu, 0x1d1d2d2du, 0x0d1d1d1du, 0x0d0d0d0du, 0x2b2b2b0du, 0x1b1b2b2bu, 0x1b1b1b1bu, 0x0b0b0b0bu, 0x2929290bu, 0x19192929u, 0x19191919u, 0x09090909u, 0x27270909u, 0x17272727u, 0x17171717u, 0x07070707u, 0x25250707u, 0x15252525u, 0x15151515u, 0x05050505u, 0x23230505u, 0x13232323u, 0x13131313u, 0x03030313u, 0x21210303u, 0x11212121u, 0x11111111u, 0x01010111u);
++const uint astc_q128_near[64] = uint[](0x01010000u, 0x03030202u, 0x05050404u, 0x07070606u, 0x09090808u, 0x0b0b0a0au, 0x0d0d0c0cu, 0x0f0f0e0eu, 0x11111010u, 0x13131212u, 0x15151414u, 0x17171616u, 0x19191818u, 0x1b1b1a1au, 0x1d1d1c1cu, 0x1f1f1e1eu, 0x21212020u, 0x23232222u, 0x25252424u, 0x27272626u, 0x29292828u, 0x2b2b2a2au, 0x2d2d2c2cu, 0x2f2f2e2eu, 0x31313030u, 0x33333232u, 0x35353434u, 0x37373636u, 0x39393838u, 0x3b3b3a3au, 0x3d3d3c3cu, 0x3f3f3e3eu, 0x41404040u, 0x43424241u, 0x45444443u, 0x47464645u, 0x49484847u, 0x4b4a4a49u, 0x4d4c4c4bu, 0x4f4e4e4du, 0x5150504fu, 0x53525251u, 0x55545453u, 0x57565655u, 0x59585857u, 0x5b5a5a59u, 0x5d5c5c5bu, 0x5f5e5e5du, 0x6160605fu, 0x63626261u, 0x65646463u, 0x67666665u, 0x69686867u, 0x6b6a6a69u, 0x6d6c6c6bu, 0x6f6e6e6du, 0x7170706fu, 0x73727271u, 0x75747473u, 0x77767675u, 0x79787877u, 0x7b7a7a79u, 0x7d7c7c7bu, 0x7f7e7e7du);
++#endif
++int astc_byte(uint w, int i) { return int((w >> uint((i & 3) * 8)) & 0xffu); }
++int astc_trit_enc_at(int i) { return astc_byte(astc_trit_enc[i >> 2], i); }
++int astc_q48_unq_at(int i) { return astc_byte(astc_q48_unq[i >> 2], i); }
++int astc_q48_near_at(int i) { return astc_byte(astc_q48_near[i >> 2], i); }
++int astc_q128_near_at(int i) { return astc_byte(astc_q128_near[i >> 2], i); }
++
++/* The block being built. e0 and e1 are the two endpoints per channel, which the ISE writes in the
++ * order r0 r1 g0 g1 b0 b1 a0 a1. The weights are packed in the order the ISE writes them, 3 bits
++ * each for 8 levels and 2 bits otherwise, plane 0 / plane 1 interleaved per texel for dual plane.
++ * No arrays, here or below: Mali keeps any array of more than 8 entries on the stack. */
++struct AstcBlk {
++   int mode;
++   int dual;
++   int ccs;
++   int cem;
++   int ep_range;
++   int w_levels;
++   ivec4 e0;
++   ivec4 e1;
++   uvec2 w;
++};
++
++/* n <= 8 bits at bit `off` of a 64-bit value, read and replaced. */
++uint astc_get64(uvec2 v, int off, int n)
++{
++   const uint x = off >= 32 ? v.y >> uint(off - 32)
++                            : (v.x >> uint(off)) | (off == 0 ? 0u : v.y << uint(32 - off));
++   return x & ((1u << uint(n)) - 1u);
++}
++
++void astc_set64(inout uvec2 v, int off, int n, uint val)
++{
++   const uint m = (1u << uint(n)) - 1u;
++   val &= m;
++   if (off >= 32) {
++      v.y = (v.y & ~(m << uint(off - 32))) | (val << uint(off - 32));
++   } else {
++      v.x = (v.x & ~(m << uint(off))) | (val << uint(off));
++      if (off + n > 32)
++         v.y = (v.y & ~(m >> uint(32 - off))) | (val >> uint(32 - off));
++   }
++}
++
++int astc_wbits(int levels)
++{
++   return levels == 8 ? 3 : 2;
++}
++
++int astc_w_get(AstcBlk b, int i)
++{
++   const int nb = astc_wbits(b.w_levels);
++   return int(astc_get64(b.w, i * nb, nb));
++}
++
++void astc_w_set(inout AstcBlk b, int i, int v)
++{
++   const int nb = astc_wbits(b.w_levels);
++   astc_set64(b.w, i * nb, nb, uint(v));
++}
++
++/* Endpoint k in ISE order. */
++int astc_ep(AstcBlk b, int k)
++{
++   return (k & 1) != 0 ? b.e1[k >> 1] : b.e0[k >> 1];
++}
++
++/* n <= 32 bits of v at bit `off` of the block, whose bits there are still 0. */
++void astc_put(inout uvec4 o, int off, int n, uint v)
++{
++   if (n < 32)
++      v &= (1u << uint(n)) - 1u;
++   const int w = off >> 5;
++   const uint s = uint(off & 31);
++   const uint lo = v << s;
++   const uint hi = s != 0u && int(s) + n > 32 ? v >> (32u - s) : 0u;
++   o.x |= w == 0 ? lo : 0u;
++   o.y |= w == 1 ? lo : (w == 0 ? hi : 0u);
++   o.z |= w == 2 ? lo : (w == 1 ? hi : 0u);
++   o.w |= w == 3 ? lo : (w == 2 ? hi : 0u);
++}
++
++int astc_ep_unq(int range, int v)
++{
++   return range == 256 ? v : range == 128 ? ((v << 1) | (v >> 6)) : astc_q48_unq_at(v);
++}
++
++int astc_ep_near(int range, int x)
++{
++   return range == 256 ? x : range == 128 ? astc_q128_near_at(x) : astc_q48_near_at(x);
++}
++
++int astc_w_unq(int levels, int v)
++{
++   if (levels == 3)
++      return v * 32;
++   int r = levels == 8 ? ((v << 3) | v) : ((v << 4) | (v << 2) | v);
++   return r > 32 ? r + 1 : r;
++}
++
++/* The endpoint ISE from bit 17: 8 or 7 plain bits per value, or for range 48 a trit and 4 bits,
++ * five values per group laid out m0 T[1:0] m1 T[3:2] m2 T[4] m3 T[6:5] m4 T[7] and truncated
++ * after the last value. */
++void astc_put_ep(inout uvec4 o, AstcBlk b)
++{
++   const int nep = b.cem == 12 ? 8 : 6;
++   if (b.ep_range != 48) {
++      const int nb = b.ep_range == 128 ? 7 : 8;
++      for (int k = 0; k < nep; k++)
++         astc_put(o, 17 + k * nb, nb, uint(astc_ep(b, k)));
++      return;
++   }
++   int pos = 17;
++   for (int g = 0; g < nep; g += 5) {
++      const int n = min(nep - g, 5);
++      int tv = 0;
++      for (int i = n - 1; i >= 0; i--)
++         tv = tv * 3 + (astc_ep(b, g + i) >> 4);
++      const uint T = uint(astc_trit_enc_at(tv));
++      for (int i = 0; i < n; i++) {
++         /* T bits after value i: from bit 0 2 4 5 7, 2 2 1 2 1 of them. */
++         const uint tlo = (0x75420u >> uint(4 * i)) & 15u;
++         const uint tn = (0x12122u >> uint(4 * i)) & 15u;
++         astc_put(o, pos, 4, uint(astc_ep(b, g + i) & 15));
++         astc_put(o, pos + 4, int(tn), (T >> tlo) & ((1u << tn) - 1u));
++         pos += 4 + int(tn);
++      }
++   }
++}
++
++/* The weight ISE, bit 0 first, and its length in bits. With 3 levels a weight is a trit alone,
++ * so a group of five is the 8 bits of T, truncated to 2 4 5 7 8 bits after 1 2 3 4 5 values. */
++int astc_w_stream(AstcBlk b, out uvec2 ws)
++{
++   const int nw = b.dual != 0 ? 32 : 16;
++   if (b.w_levels != 3) {
++      const int nbits = nw * astc_wbits(b.w_levels);
++      ws = uvec2(b.w.x, nbits >= 64 ? b.w.y : b.w.y & ((1u << uint(nbits - 32)) - 1u));
++      return nbits;
++   }
++   ws = uvec2(0u);
++   int pos = 0;
++   for (int g = 0; g < nw; g += 5) {
++      const int n = min(nw - g, 5);
++      int tv = 0;
++      for (int i = n - 1; i >= 0; i--)
++         tv = tv * 3 + astc_w_get(b, g + i);
++      const int nt = int((0x875420u >> uint(4 * n)) & 15u);
++      astc_set64(ws, pos, nt, uint(astc_trit_enc_at(tv)));
++      pos += nt;
++   }
++   return pos;
++}
++
++uvec4 astc_pack(AstcBlk b)
++{
++   uvec4 o = uvec4(0u);
++   astc_put(o, 0, 11, uint(b.mode));
++   astc_put(o, 13, 4, uint(b.cem));
++   astc_put_ep(o, b);
++
++   /* The weight stream runs down from bit 127, bit-reversed. */
++   uvec2 ws;
++   const int wbits = astc_w_stream(b, ws);
++   o.w |= bitfieldReverse(ws.x);
++   o.z |= bitfieldReverse(ws.y);
++   if (b.dual != 0)
++      astc_put(o, 128 - wbits - 2, 2, uint(b.ccs));
++   return o;
++}
++
++int astc_sum3(AstcBlk b, bool hi)
++{
++   const ivec4 e = hi ? b.e1 : b.e0;
++   return astc_ep_unq(b.ep_range, e.r) + astc_ep_unq(b.ep_range, e.g) +
++          astc_ep_unq(b.ep_range, e.b);
++}
++
++void astc_order(inout AstcBlk b)
++{
++   if (astc_sum3(b, true) >= astc_sum3(b, false))
++      return;
++   const ivec4 t = b.e0;
++   b.e0 = b.e1;
++   b.e1 = t;
++   /* Every weight w becomes levels - 1 - w: the complement for 4 and 8 levels, 0 <-> 2 for 3. */
++   if (b.w_levels == 3)
++      b.w ^= (~b.w & uvec2(0x55555555u)) << 1u;
++   else
++      b.w = ~b.w;
++}
++
++ivec3 astc_565(uint c)
++{
++   int r = int((c >> 11) & 31u), g = int((c >> 5) & 63u), bl = int(c & 31u);
++   return ivec3((r << 3) | (r >> 2), (g << 2) | (g >> 4), (bl << 3) | (bl >> 2));
++}
++
++AstcBlk astc_blk_init()
++{
++   AstcBlk b;
++   b.mode = 0;
++   b.dual = 0;
++   b.ccs = 3;
++   b.cem = 8;
++   b.ep_range = 256;
++   b.w_levels = 4;
++   b.e0 = ivec4(0);
++   b.e1 = ivec4(0);
++   b.w = uvec2(0u);
++   return b;
++}
++
++/* BC1: a 4-colour block keeps its endpoints and indices; a 3-colour block needs the midpoint, so
++ * trits; one with transparent texels also puts alpha on its own plane. `off` is the bit offset of
++ * the colour block in blk. The index maps are nibble tables: entry i at bits 4i. */
++uvec4 astc_from_bc1(uvec4 blk, int off, bool rgba)
++{
++   const uint c0 = bc_bits(blk, off, 16), c1 = bc_bits(blk, off + 16, 16);
++   const uint idx = bc_bits(blk, off + 32, 32);
++   const ivec3 e0 = astc_565(c0), e1 = astc_565(c1);
++   AstcBlk b = astc_blk_init();
++   const bool uses3 = (idx & (idx >> 1) & 0x55555555u) != 0u;
++
++   if (c0 > c1) {
++      b.mode = 0x042;
++      for (int t = 0; t < 16; t++)
++         astc_w_set(b, t, int((0x2130u >> (4u * ((idx >> uint(2 * t)) & 3u))) & 15u));
++   } else if (!(uses3 && rgba)) {
++      /* Index 3 of an opaque BC1 is black, off the line: take the palette entry nearest black. */
++      const uint black = (e0.r + e0.g + e0.b) <= (e1.r + e1.g + e1.b) ? 0u : 2u;
++      const uint map3 = 0x0120u | (black << 12);
++      b.mode = 0x051;
++      b.w_levels = 3;
++      for (int t = 0; t < 16; t++)
++         astc_w_set(b, t, int((map3 >> (4u * ((idx >> uint(2 * t)) & 3u))) & 15u));
++   } else {
++      b.mode = 0x451;
++      b.dual = 1;
++      b.cem = 12;
++      b.ep_range = 128;
++      b.w_levels = 3;
++      for (int t = 0; t < 16; t++) {
++         const uint i = (idx >> uint(2 * t)) & 3u;
++         astc_w_set(b, t * 2, int((0x0120u >> (4u * i)) & 15u));
++         astc_w_set(b, t * 2 + 1, i == 3u ? 0 : 2);
++      }
++      b.e0.a = 0;   /* alpha 0 */
++      b.e1.a = 127; /* alpha 255 */
++   }
++   for (int c = 0; c < 3; c++) {
++      b.e0[c] = astc_ep_near(b.ep_range, e0[c]);
++      b.e1[c] = astc_ep_near(b.ep_range, e1[c]);
++   }
++   astc_order(b);
++   return astc_pack(b);
++}
++
++/* BC2/BC3: the colour half (always four colours) on plane 0, the 16 alpha values on plane 1. */
++uvec4 astc_from_bc23(uvec4 blk, bool bc3)
++{
++   int pal[8] = int[](0, 0, 0, 0, 0, 0, 0, 0);
++   if (bc3) {
++      const int a0 = int(bc_bits(blk, 0, 8)), a1 = int(bc_bits(blk, 8, 8));
++      pal[0] = a0;
++      pal[1] = a1;
++      if (a0 > a1) {
++         for (int i = 1; i < 7; i++)
++            pal[i + 1] = ((7 - i) * a0 + i * a1 + 3) / 7;
++      } else {
++         for (int i = 1; i < 5; i++)
++            pal[i + 1] = ((5 - i) * a0 + i * a1 + 2) / 5;
++         pal[6] = 0;
++         pal[7] = 255;
++      }
++   }
++
++   const uint c0 = bc_bits(blk, 64, 16), c1 = bc_bits(blk, 80, 16), idx = bc_bits(blk, 96, 32);
++   const ivec3 e0 = astc_565(c0), e1 = astc_565(c1);
++   AstcBlk b = astc_blk_init();
++   b.mode = 0x442;
++   b.dual = 1;
++   b.cem = 12;
++   b.ep_range = 48;
++   int amin = 255, amax = 0;
++   for (int t = 0; t < 16; t++) {
++      astc_w_set(b, t * 2, int((0x2130u >> (4u * ((idx >> uint(2 * t)) & 3u))) & 15u));
++      const int a = bc3 ? pal[bc_bits(blk, 16 + 3 * t, 3)] : int(bc_bits(blk, 4 * t, 4)) * 17;
++      amin = min(amin, a);
++      amax = max(amax, a);
++   }
++   for (int c = 0; c < 3; c++) {
++      b.e0[c] = astc_ep_near(48, e0[c]);
++      b.e1[c] = astc_ep_near(48, e1[c]);
++   }
++   b.e0.a = astc_ep_near(48, amin);
++   b.e1.a = astc_ep_near(48, amax);
++   const int A0 = astc_ep_unq(48, b.e0.a) * 257, A1 = astc_ep_unq(48, b.e1.a) * 257;
++   for (int t = 0; t < 16; t++) {
++      const int a = bc3 ? pal[bc_bits(blk, 16 + 3 * t, 3)] : int(bc_bits(blk, 4 * t, 4)) * 17;
++      int best = 0, bd = 1 << 30;
++      for (int q = 0; q < 4; q++) {
++         const int w = astc_w_unq(4, q);
++         const int d = abs(((A0 * (64 - w) + A1 * w + 32) >> 6) - a * 257);
++         if (d < bd) {
++            bd = d;
++            best = q;
++         }
++      }
++      astc_w_set(b, t * 2 + 1, best);
++   }
++   astc_order(b);
++   return astc_pack(b);
++}
++
++/* Decoded texels (BC7, in bc_px): CEM 8 with 8 weight levels when opaque; with alpha, dual-plane
++ * CEM 12 (alpha on its own weights) or single-plane CEM 12 with 8-bit endpoints, whichever fits
++ * better. */
++void astc_fit_weights(inout AstcBlk b)
++{
++   ivec4 E0, E1;
++   for (int c = 0; c < 3; c++) {
++      E0[c] = astc_ep_unq(b.ep_range, b.e0[c]);
++      E1[c] = astc_ep_unq(b.ep_range, b.e1[c]);
++   }
++   E0.a = b.cem == 12 ? astc_ep_unq(b.ep_range, b.e0.a) : 255;
++   E1.a = b.cem == 12 ? astc_ep_unq(b.ep_range, b.e1.a) : 255;
++   for (int t = 0; t < 16; t++) {
++      const ivec4 tx = bc_px_get(t);
++      for (int pl = 0; pl < (b.dual != 0 ? 2 : 1); pl++) {
++         int best = 0, bd = 1 << 30;
++         for (int q = 0; q < b.w_levels; q++) {
++            const int w = astc_w_unq(b.w_levels, q);
++            int d2 = 0;
++            for (int c = 0; c < 4; c++) {
++               if (b.dual != 0 && ((c == b.ccs) != (pl == 1)))
++                  continue;
++               const int d = ((E0[c] * (64 - w) + E1[c] * w + 32) >> 6) - tx[c];
++               d2 += d * d;
++            }
++            if (d2 < bd) {
++               bd = d2;
++               best = q;
++            }
++         }
++         astc_w_set(b, b.dual != 0 ? t * 2 + pl : t, best);
++      }
++   }
++}
++
++int astc_fit_err(AstcBlk b)
++{
++   ivec4 E0, E1;
++   for (int c = 0; c < 3; c++) {
++      E0[c] = astc_ep_unq(b.ep_range, b.e0[c]);
++      E1[c] = astc_ep_unq(b.ep_range, b.e1[c]);
++   }
++   E0.a = b.cem == 12 ? astc_ep_unq(b.ep_range, b.e0.a) : 255;
++   E1.a = b.cem == 12 ? astc_ep_unq(b.ep_range, b.e1.a) : 255;
++   int e = 0;
++   for (int t = 0; t < 16; t++) {
++      const ivec4 tx = bc_px_get(t);
++      for (int c = 0; c < 4; c++) {
++         const int wi = b.dual != 0 ? astc_w_get(b, t * 2 + (c == b.ccs ? 1 : 0)) : astc_w_get(b, t);
++         const int w = astc_w_unq(b.w_levels, wi);
++         const int v = (E0[c] * 257 * (64 - w) + E1[c] * 257 * w + 32) >> 6;
++         const int d = (v >> 8) - tx[c];
++         e += d * d;
++      }
++   }
++   return e;
++}
++
++uvec4 astc_from_texels()
++{
++   ivec4 lo = ivec4(255), hi = ivec4(0);
++   for (int t = 0; t < 16; t++) {
++      lo = min(lo, bc_px_get(t));
++      hi = max(hi, bc_px_get(t));
++   }
++   if (lo.a == 255) {
++      AstcBlk b = astc_blk_init();
++      b.mode = 0x053;
++      b.w_levels = 8;
++      b.e0 = ivec4(lo.rgb, 0);
++      b.e1 = ivec4(hi.rgb, 0);
++      astc_fit_weights(b);
++      return astc_pack(b);
++   }
++   AstcBlk best = astc_blk_init();
++   int be = 1 << 30;
++   for (int dual = 0; dual < 2; dual++) {
++      AstcBlk b = astc_blk_init();
++      b.mode = dual != 0 ? 0x442 : 0x042;
++      b.dual = dual;
++      b.cem = 12;
++      b.ep_range = dual != 0 ? 48 : 256;
++      for (int c = 0; c < 4; c++) {
++         b.e0[c] = astc_ep_near(b.ep_range, lo[c]);
++         b.e1[c] = astc_ep_near(b.ep_range, hi[c]);
++      }
++      astc_order(b);
++      astc_fit_weights(b);
++      const int e = astc_fit_err(b);
++      if (e < be) {
++         be = e;
++         best = b;
++      }
++   }
++   return astc_pack(best);
++}
++#endif
++
++/* ------------------------------------------------------------------- main */
++
++void main()
++{
++   /* One invocation per 4x4 block; radv_meta_bc_decode.c sizes the dispatch in blocks.
++    * Skip out-of-range invocations: a zero block has no BC7 mode bit and would read the mode
++    * tables out of bounds, corrupting other lanes. */
++   ivec2 nblocks = ivec2((pc.extent_x + 3) >> 2, (pc.extent_y + 3) >> 2);
++   if (gl_GlobalInvocationID.x >= uint(nblocks.x) || gl_GlobalInvocationID.y >= uint(nblocks.y))
++      return;
++
++   int bx = int(gl_GlobalInvocationID.x);
++   int by = int(gl_GlobalInvocationID.y);
++   int layer = int(gl_GlobalInvocationID.z);
++
++   /* Top-left texel of this block. pc.offset is block-aligned, so >>2 gives the block index. */
++   ivec3 c0 = ivec3(pc.offset.x + bx * 4, pc.offset.y + by * 4, pc.offset.z + layer);
++#if defined(BC_SRC_BUFFER)
++   uvec4 blk = BcSrcBlocks(pc.src_va).b[uint(layer) * pc.src_slice_blocks + uint(by) * pc.src_row_blocks + uint(bx)];
++#else
++   uvec4 blk = texelFetch(s_blocks, ivec3(c0.x >> 2, c0.y >> 2, c0.z), 0);
++#endif
++
++   /* [BCCONTENT]: sample 64 source blocks per dispatch for the content-repeat census.
++    * Unsynchronised reads can show false distinct keys, never false matches. */
++   if (pc.hash_slot >= 0) {
++      const int total = nblocks.x * nblocks.y;
++      const int idx = by * nblocks.x + bx;
++      const int stride = max(1, total / 64);
++      if (idx % stride == 0) {
++         const int k = idx / stride;
++         if (k < 64) {
++            uint h = blk.x * 0x9e3779b9u;
++            h ^= blk.y * 0x85ebca6bu;
++            h ^= blk.z * 0xc2b2ae35u;
++            h ^= blk.w * 0x27d4eb2fu;
++            h ^= uint(idx) * 0x165667b1u;
++            h ^= h >> 15;
++            hist.bucket[BC_HASH_BASE + uint(pc.hash_slot) * 64u + uint(k)] = h;
++         }
++      }
++   }
++
++   /* 1 in 64 blocks feeds the histogram (endpoints are bytes 0-1, already read).
++    * Skipped on the transcode path, which must stay ALU-free. */
++#if !defined(BC_OUT_U32X4) && !defined(BC_OUT_EAC) && !defined(BC_OUT_BC3) && \
++    !defined(BC_OUT_ASTC) && !defined(BC_OUT_EAC_R)
++   if (((bx | by) & 7) == 0) {
++      if (pc.format == BC_FMT_BC4_UNORM || pc.format == BC_FMT_BC4_SNORM) {
++         bc_record_spread(blk, 0, int(bc_bits(blk, 0, 8)), int(bc_bits(blk, 8, 8)));
++      } else if (pc.format == BC_FMT_BC5_UNORM || pc.format == BC_FMT_BC5_SNORM) {
++         int r0 = int(bc_bits(blk, 0, 8)), r1 = int(bc_bits(blk, 8, 8));
++         int g0 = int(bc_bits(blk, 64, 8)), g1 = int(bc_bits(blk, 72, 8));
++         bc_record_spread(blk, 0, r0, r1);
++         bc_record_spread(blk, 64, g0, g1);
++         bc_record_rg(r0, r1, g0, g1);
++      } else if (pc.format == BC_FMT_BC7) {
++         bc_record_bc7(blk);
++      }
++   }
++#endif
++
++#if defined(BC_OUT_U32X4)
++   /* BC4 -> BC3, no decode: BC3's alpha half is a BC4 block, so the hardware decodes it.
++    * The colour half is zeroed; the view swizzles R <- A (radv_image_view.c).
++    * The BC3 alpha unit is off by up to 2/255 on ~23% of texels.
++    * BC4_SNORM is not routed here: the alpha block decodes as unorm. */
++   imageStore(o_img, ivec3(c0.x >> 2, c0.y >> 2, c0.z), uvec4(blk.x, blk.y, 0u, 0u));
++#elif defined(BC_OUT_EAC)
++   /* BC5 -> EAC_R11G11, no decode: two BC4-channel re-encodes via lookup (see bc_eac_encode()).
++    * The plane stays compressed at 16 bytes per block. BC5_SNORM is not routed here. */
++   uvec2 r = bc_eac_encode(blk.xy);
++   uvec2 g = bc_eac_encode(blk.zw);
++   imageStore(o_img, ivec3(c0.x >> 2, c0.y >> 2, c0.z), uvec4(r.x, r.y, g.x, g.y));
++#elif defined(BC_OUT_EAC_R)
++   /* BC4 -> EAC_R11, the same re-encode for one channel. */
++   uvec2 r = bc_eac_encode(blk.xy);
++   imageStore(o_img, ivec3(c0.x >> 2, c0.y >> 2, c0.z), uvec4(r.x, r.y, 0u, 0u));
++#elif defined(BC_OUT_ASTC)
++   uvec4 o;
++   if (pc.format == BC_FMT_BC7) {
++      bc7_decode_block(blk);
++      o = astc_from_texels();
++   } else if (pc.format == BC_FMT_BC2 || pc.format == BC_FMT_BC3) {
++      o = astc_from_bc23(blk, pc.format == BC_FMT_BC3);
++   } else {
++      o = astc_from_bc1(blk, 0, pc.format == BC_FMT_BC1_RGBA);
++   }
++   imageStore(o_img, ivec3(c0.x >> 2, c0.y >> 2, c0.z), o);
++#elif defined(BC_OUT_BC3)
++   /* BC7 -> BC3: same shape, no endpoint search. See bc_bc3_encode(). */
++   bc7_decode_block(blk);
++   imageStore(o_img, ivec3(c0.x >> 2, c0.y >> 2, c0.z), bc_bc3_encode());
++#elif defined(BC_OUT_F16)
++   if (pc.format == BC_FMT_BC6H_UF16 || pc.format == BC_FMT_BC6H_SF16) {
++      bc6h_decode_store(blk, pc.format == BC_FMT_BC6H_SF16, c0, bx, by);
++   } else {
++      for (int t = 0; t < 16; t++)
++         bc_store_texel(c0, bx, by, t, vec4(0.0, 0.0, 0.0, 1.0));
++   }
++#else
++   vec4 texels[16];
++   float red[16], green[16];
++   switch (pc.format) {
++/* RGTC reaches this switch only as BC_OUT_SNORM8 (BC4/BC5_UNORM go to U32X4/EAC). Guarded out of
++ * the f16/unorm8 variants to cut compile time. */
++#if defined(BC_OUT_SNORM8)
++   case BC_FMT_BC4_UNORM:
++      bc_rgtc_block(blk, 0, false, red);
++      for (int t = 0; t < 16; t++) texels[t] = vec4(red[t], 0.0, 0.0, 1.0);
++      break;
++   case BC_FMT_BC4_SNORM:
++      bc_rgtc_block(blk, 0, true, red);
++      for (int t = 0; t < 16; t++) texels[t] = vec4(red[t], 0.0, 0.0, 1.0);
++      break;
++   case BC_FMT_BC5_UNORM:
++      bc_rgtc_block(blk, 0, false, red);
++      bc_rgtc_block(blk, 64, false, green);
++      for (int t = 0; t < 16; t++) texels[t] = vec4(red[t], green[t], 0.0, 1.0);
++      break;
++   case BC_FMT_BC5_SNORM:
++      bc_rgtc_block(blk, 0, true, red);
++      bc_rgtc_block(blk, 64, true, green);
++      for (int t = 0; t < 16; t++) texels[t] = vec4(red[t], green[t], 0.0, 1.0);
++      break;
++#endif
++   default: /* BC_FMT_BC7 */
++/* Every variant that consumes decoded BC7 texels must be listed here: the #else writes opaque
++ * black instead of failing. See also bc_store_format() in radv_meta_bc_decode.c. */
++#if defined(BC_OUT_UNORM8)
++      bc7_decode_block(blk);
++      for (int t = 0; t < 16; t++) texels[t] = vec4(bc_px_get(t)) / 255.0;
++#else
++      for (int t = 0; t < 16; t++) texels[t] = vec4(0.0, 0.0, 0.0, 1.0);
++#endif
++      break;
++   }
++
++   /* Bounds-check every texel: the image extent need not be a multiple of 4, so the last block in
++    * a row or column is partially outside it. */
++   for (int t = 0; t < 16; t++) {
++      int lx = t & 3, ly = t >> 2;
++      if (bx * 4 + lx >= pc.extent_x || by * 4 + ly >= pc.extent_y)
++         continue;
++      imageStore(o_img, ivec3(c0.x + lx, c0.y + ly, c0.z), texels[t]);
++   }
++#endif
++}
+diff --git a/src/compiler/meson.build b/src/compiler/meson.build
+index 68f083273dfbbb1739b6d1c131b7606e8b6f3878..67895c706b0accf98c8ca122dc9033e684aa81f5 100644
+--- a/src/compiler/meson.build
++++ b/src/compiler/meson.build
+@@ -25,6 +25,7 @@ builtin_types_c = custom_target(
+ float64_glsl_file = files('glsl/float64.glsl')
+ 
+ astc_decoder_glsl_file = files('glsl/astc_decoder.glsl')
++bc_decoder_glsl_file = files('glsl/bc_decoder.glsl')
+ float32_glsl_file = files('glsl/float32.glsl')
+ 
+ files_libcompiler = files(
+diff --git a/src/compiler/nir/nir.h b/src/compiler/nir/nir.h
+index 9a9c62ef8275bd9f93f1c57e065742b229570c33..1969b265efa2ae55649831102d840f00174ce273 100644
+--- a/src/compiler/nir/nir.h
++++ b/src/compiler/nir/nir.h
+@@ -763,6 +763,13 @@ typedef struct nir_variable {
+        */
+       unsigned per_vertex : 1;
+ 
++      /**
++       * VK_NV_geometry_shader_passthrough / SpvDecorationPassthroughNV: a geometry shader input
++       * copied straight to its output for every vertex. Lowered by
++       * radv_nir_lower_passthrough_gs.c.
++       */
++      unsigned passthrough : 1;
++
+       /**
+        * Whether the shared memory block that this variable represent alias
+        * with other similarly decorated shared memory blocks.  These are Blocks
+diff --git a/src/compiler/nir/nir_split_per_member_structs.c b/src/compiler/nir/nir_split_per_member_structs.c
+index f285c9421ec282377824cf9886d07c4f69fa9083..d921bee42a15d8b0a6db7f40c278b600a77bb7f7 100644
+--- a/src/compiler/nir/nir_split_per_member_structs.c
++++ b/src/compiler/nir/nir_split_per_member_structs.c
+@@ -92,6 +92,10 @@ split_variable(struct nir_variable *var, nir_shader *shader,
+             glsl_get_struct_field(var->interface_type, i);
+       }
+       members[i]->data = var->members[i];
++
++      /* Member data comes from var->members[i], so block-level decorations are lost here. A block
++       * marked passthrough (gl_PerVertex with PassthroughNV) means every member is passthrough. */
++      members[i]->data.passthrough |= var->data.passthrough;
+    }
+ 
+    _mesa_hash_table_insert(var_to_member_map, var, members);
+diff --git a/src/compiler/nir/nir_split_vars.c b/src/compiler/nir/nir_split_vars.c
+index 7f2d4f4ca93e9d736cae19372539a6039d936472..627c525cfaa49afdbdc7f67be8cb2e2c1a47ec68 100644
+--- a/src/compiler/nir/nir_split_vars.c
++++ b/src/compiler/nir/nir_split_vars.c
+@@ -323,6 +323,10 @@ split_struct_derefs_impl(nir_function_impl *impl,
+             case nir_deref_type_var:
+                assert(new_deref == NULL);
+                new_deref = nir_build_deref_var(&b, split_var);
++               /* Keep the pointer width of the deref being replaced: a library compiled as a
++                * kernel has 64-bit derefs, while nir_build_deref_var picks 32 bits for any
++                * other stage, and the two must not be mixed in one shader. */
++               new_deref->def.bit_size = p->def.bit_size;
+                break;
+ 
+             case nir_deref_type_array:
+@@ -883,6 +887,7 @@ split_array_access_impl(nir_function_impl *impl,
+             assert(!split->splits && split->var);
+ 
+             nir_deref_instr *new_deref = nir_build_deref_var(&b, split->var);
++            new_deref->def.bit_size = path.path[0]->def.bit_size;
+             for (unsigned i = 0; i < info->num_levels; i++) {
+                if (!info->levels[i].split) {
+                   new_deref = nir_build_deref_follower(&b, new_deref,
+diff --git a/src/compiler/spirv/spirv_to_nir.c b/src/compiler/spirv/spirv_to_nir.c
+index 65e6546a1e1cd1bee5b0b70fd568308e0b6f916b..8ba2ab18a1f21b02866b70cda7cc427cfbbb3bc4 100644
+--- a/src/compiler/spirv/spirv_to_nir.c
++++ b/src/compiler/spirv/spirv_to_nir.c
+@@ -165,6 +165,9 @@ static const struct spirv_capabilities implemented_capabilities = {
+    .ShaderClockKHR = true,
+    .ShaderEnqueueAMDX = true,
+    .ShaderLayer = true,
++   /* SPV_NV_geometry_shader_passthrough: PassthroughNV is recorded on the variable
++    * (nir_variable_data::passthrough); the driver lowers it (radv_nir_lower_passthrough_gs.c). */
++   .GeometryShaderPassthroughNV = true,
+    .ShaderNonUniformEXT = true,
+    .ShaderSMBuiltinsNV = true,
+    .ShaderViewportIndex = true,
+diff --git a/src/compiler/spirv/vtn_variables.c b/src/compiler/spirv/vtn_variables.c
+index 4c4f140fa5fa837332251176839744ba085c6522..1859b6e5f1e4548d39d5136459015b927aa88c23 100644
+--- a/src/compiler/spirv/vtn_variables.c
++++ b/src/compiler/spirv/vtn_variables.c
+@@ -1547,6 +1547,13 @@ apply_var_decoration(struct vtn_builder *b,
+       var_data->per_vertex = true;
+       break;
+ 
++   case SpvDecorationPassthroughNV:
++      /* SPV_NV_geometry_shader_passthrough. */
++      vtn_fail_if(b->shader->info.stage != MESA_SHADER_GEOMETRY,
++                  "PassthroughNV decoration only allowed in Geometry shaders");
++      var_data->passthrough = true;
++      break;
++
+    case SpvDecorationNodeMaxPayloadsAMDX:
+       vtn_fail_if(b->shader->info.stage != MESA_SHADER_COMPUTE,
+                   "NodeMaxPayloadsAMDX decoration only allowed in compute shaders");
+diff --git a/src/gallium/auxiliary/util/u_threaded_context.c b/src/gallium/auxiliary/util/u_threaded_context.c
+index c2beee2a3381e48ffe4b53125f38069eeda73576..eced267945b31b3879b83fd3b83cd2b06d654cfb 100644
+--- a/src/gallium/auxiliary/util/u_threaded_context.c
++++ b/src/gallium/auxiliary/util/u_threaded_context.c
+@@ -24,6 +24,8 @@
+  *
+  **************************************************************************/
+ 
++#include "util/os_time.h"
++#include "util/u_xclipse_prof.h"
+ #include "util/u_threaded_context.h"
+ #include "util/u_cpu_detect.h"
+ #include "util/format/u_format.h"
+@@ -739,7 +741,10 @@ _tc_sync(struct threaded_context *tc, UNUSED const char *info, UNUSED const char
+ 
+    /* Only wait for queued calls... */
+    if (!util_queue_fence_is_signalled(&last->fence)) {
++      const int64_t t0 = u_xclipse_prof_active() ? os_time_get_nano() : 0;
+       util_queue_fence_wait(&last->fence);
++      if (t0)
++         u_xclipse_prof_wait(U_XCLIPSE_WAIT_TC_SYNC, os_time_get_nano() - t0);
+       synced = true;
+    }
+ 
+@@ -3306,7 +3311,7 @@ tc_texture_subdata(struct pipe_context *_pipe,
+       ended = tc_check_fb_access(tc, NULL, resource);
+ 
+    /* Small uploads can be enqueued, big uploads must sync. */
+-   if (size <= TC_MAX_SUBDATA_BYTES) {
++   if (size <= TC_MAX_TEXTURE_SUBDATA_BYTES) {
+       struct tc_texture_subdata *p =
+          tc_add_slot_based_call(tc, TC_CALL_texture_subdata, tc_texture_subdata, size);
+ 
+diff --git a/src/gallium/auxiliary/util/u_threaded_context.h b/src/gallium/auxiliary/util/u_threaded_context.h
+index 658b8e96f7a21f520b4905d7328295f7ad551a1c..9ffb8e9d093f5dace393b3c15d145d770ee52c20 100644
+--- a/src/gallium/auxiliary/util/u_threaded_context.h
++++ b/src/gallium/auxiliary/util/u_threaded_context.h
+@@ -282,6 +282,11 @@ struct tc_unflushed_batch_token;
+  */
+ #define TC_MAX_SUBDATA_BYTES        320
+ 
++/* Texture uploads up to this size are copied into the batch instead of syncing the driver thread:
++ * a 32x32 RGBA8 sprite, the size of the per-tick animated-texture updates games do by the hundred.
++ * Well under a batch (TC_SLOTS_PER_BATCH * 8 bytes). */
++#define TC_MAX_TEXTURE_SUBDATA_BYTES 4096
++
+ enum tc_binding_type {
+    TC_BINDING_VERTEX_BUFFER,
+    TC_BINDING_STREAMOUT_BUFFER,
+diff --git a/src/gallium/include/frontend/api.h b/src/gallium/include/frontend/api.h
+index e1e10ae5bb50cad39b2675a26d49bce4d1a30035..4757bb8c7a645429b90bdf63f83271e6f5f8e234 100644
+--- a/src/gallium/include/frontend/api.h
++++ b/src/gallium/include/frontend/api.h
+@@ -89,6 +89,8 @@ enum st_attachment_type {
+ #define ST_FLUSH_END_OF_FRAME             (1 << 1)
+ #define ST_FLUSH_WAIT                     (1 << 2)
+ #define ST_FLUSH_FENCE_FD                 (1 << 3)
++/* Don't wait for the driver thread: the fence becomes ready once the flush has run there. */
++#define ST_FLUSH_ASYNC                    (1 << 4)
+ 
+ /**
+  * State invalidation flags to notify st_context that states have been changed
+diff --git a/src/mesa/state_tracker/st_manager.c b/src/mesa/state_tracker/st_manager.c
+index 9af523a90a962a6e026a188e924646c34bfcdc6b..86ba741fc9cf201899cf765da0bdab768be10780 100644
+--- a/src/mesa/state_tracker/st_manager.c
++++ b/src/mesa/state_tracker/st_manager.c
+@@ -796,6 +796,8 @@ st_context_flush(struct st_context *st, unsigned flags,
+       pipe_flags |= PIPE_FLUSH_END_OF_FRAME;
+    if (flags & ST_FLUSH_FENCE_FD)
+       pipe_flags |= PIPE_FLUSH_FENCE_FD;
++   if (flags & ST_FLUSH_ASYNC)
++      pipe_flags |= PIPE_FLUSH_ASYNC;
+ 
+    /* We can do these in any order because FLUSH_VERTICES will also flush
+     * the bitmap cache if there are any unflushed vertices.
+diff --git a/src/util/disk_cache.h b/src/util/disk_cache.h
+index 94681b78b31de68c748b91d4ab5d820f7ff0c8fa..7238105178b4ed89702f16746250847885807d2b 100644
+--- a/src/util/disk_cache.h
++++ b/src/util/disk_cache.h
+@@ -170,6 +170,13 @@ disk_cache_create_custom(const char *gpu_name, const char *driver_id,
+                          uint64_t driver_flags, const char *cache_dir_name,
+                          uint32_t max_size);
+ 
++/* Android: Mesa keeps the disk cache off and apps have no HOME. A driver can set an app-private
++ * directory here before disk_cache_create(); the cache is then enabled there by default.
++ * MESA_SHADER_CACHE_DISABLE / MESA_SHADER_CACHE_DIR (env or mesa.* property) still win.
++ * NULL clears it. */
++void
++disk_cache_set_default_dir(const char *dir);
++
+ /**
+  * Destroy a cache object, (freeing all associated resources).
+  */
+@@ -287,6 +294,11 @@ disk_cache_create_custom(const char *gpu_name, const char *driver_id,
+    return NULL;
+ }
+ 
++static inline void
++disk_cache_set_default_dir(const char *dir)
++{
++}
++
+ static inline void
+ disk_cache_destroy(struct disk_cache *cache)
+ {
+diff --git a/src/util/disk_cache_os.c b/src/util/disk_cache_os.c
+index 66a3f5b18a52b59d1187a6ce2afdfa1b4a7cf652..00838aba8104b871c56d6969e915effe273d8cd5 100644
+--- a/src/util/disk_cache_os.c
++++ b/src/util/disk_cache_os.c
+@@ -890,6 +890,18 @@ disk_cache_write_item_to_disk(struct disk_cache_put_job *dc_job,
+  * If the mkdir param is set we create the directory if it doesn't already
+  * exist, if it does not exist and the param is false NULL will be returned.
+  */
++/* Xclipse (Android): see disk_cache_set_default_dir() in disk_cache.h. */
++static char disk_cache_default_dir[512];
++
++void
++disk_cache_set_default_dir(const char *dir)
++{
++   if (!dir)
++      disk_cache_default_dir[0] = '\0';
++   else
++      snprintf(disk_cache_default_dir, sizeof(disk_cache_default_dir), "%s", dir);
++}
++
+ const char *
+ disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
+                               const char *driver_id,
+@@ -926,6 +938,13 @@ disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
+          return NULL;
+    }
+ 
++   /* Android: the driver-supplied app-private directory, ahead of XDG/HOME. */
++   if (path == NULL && disk_cache_default_dir[0]) {
++      path = concatenate_and_mkdir(mem_ctx, disk_cache_default_dir, cache_dir_name, mkdir);
++      if (!path)
++         return NULL;
++   }
++
+    if (path == NULL) {
+       const char *xdg_cache_home = os_get_option_secure("XDG_CACHE_HOME");
+ 
+@@ -1018,6 +1037,11 @@ disk_cache_enabled()
+    bool disable_by_default = true;
+ #else
+    bool disable_by_default = false;
++#endif
++#if DETECT_OS_ANDROID && !defined(SHADER_CACHE_DISABLE_BY_DEFAULT)
++   /* Xclipse: a driver that supplied a writable app-private directory opts in by default. */
++   if (disk_cache_default_dir[0])
++      disable_by_default = false;
+ #endif
+    char *envvar_name = "MESA_SHADER_CACHE_DISABLE";
+ #if !DETECT_OS_ANDROID
+diff --git a/src/util/libsync.h b/src/util/libsync.h
+index b22b75a11bdeb19f0ba4f0bc6e80d33d28d2bd5e..e1a9a97cdbc8fdebacde63dfa85cb23f953ba04b 100644
+--- a/src/util/libsync.h
++++ b/src/util/libsync.h
+@@ -47,7 +47,7 @@
+ extern "C" {
+ #endif
+ 
+-#if DETECT_OS_ANDROID
++#if DETECT_OS_ANDROID && ANDROID_API_LEVEL >= 26
+ /* On Android, rely on the system's libsync instead of rolling our own
+  * sync_wait() and sync_merge().  This gives us compatibility with pre-4.7
+  * Android kernels.
+diff --git a/src/util/meson.build b/src/util/meson.build
+index 744866f9bd98ab51b4dabbc180365b9ba4b2b8e4..a1087e34d7d5dff2b2d76a3f40453a578d041ea0 100644
+--- a/src/util/meson.build
++++ b/src/util/meson.build
+@@ -152,6 +152,8 @@ files_mesa_util = files(
+   'u_string.h',
+   'u_thread.c',
+   'u_thread.h',
++  'u_xclipse_prof.c',
++  'u_xclipse_prof.h',
+   'u_vector.c',
+   'u_vector.h',
+   'u_math.c',
+diff --git a/src/util/os_misc.c b/src/util/os_misc.c
+index 16dd51bfb08c2541bf85a00f689bb5a38131394b..b6c46d40077f6f69162b279bace8624e1d684b89 100644
+--- a/src/util/os_misc.c
++++ b/src/util/os_misc.c
+@@ -176,7 +176,7 @@ os_log_message(const char *message)
+  *
+  */
+ static char *
+-os_get_android_option(const char *name)
++os_get_android_option_uncached(const char *name)
+ {
+    static thread_local char os_android_option_value[PROP_VALUE_MAX];
+    char key[PROP_NAME_MAX];
+@@ -206,6 +206,47 @@ os_get_android_option(const char *name)
+    }
+    return NULL;
+ }
++
++/* Cache every answer, "not set" included: some options are read per shader, and each miss probes
++ * debug./vendor./mesa. properties (vendor.* denials spam the log). */
++#define OS_ANDROID_OPTION_CACHE_SIZE 64
++static struct {
++   char *name;
++   char *value;
++} os_android_option_cache[OS_ANDROID_OPTION_CACHE_SIZE];
++static unsigned os_android_option_cache_count;
++static simple_mtx_t os_android_option_cache_mtx = SIMPLE_MTX_INITIALIZER;
++
++static const char *
++os_get_android_option(const char *name)
++{
++   const char *ret;
++   simple_mtx_lock(&os_android_option_cache_mtx);
++   for (unsigned i = 0; i < os_android_option_cache_count; i++) {
++      if (!strcmp(os_android_option_cache[i].name, name)) {
++         ret = os_android_option_cache[i].value;
++         simple_mtx_unlock(&os_android_option_cache_mtx);
++         return ret;
++      }
++   }
++   const char *value = os_get_android_option_uncached(name);
++   ret = value;
++   if (os_android_option_cache_count < OS_ANDROID_OPTION_CACHE_SIZE) {
++      char *name_dup = strdup(name);
++      char *value_dup = value ? strdup(value) : NULL;
++      if (name_dup && (!value || value_dup)) {
++         os_android_option_cache[os_android_option_cache_count].name = name_dup;
++         os_android_option_cache[os_android_option_cache_count].value = value_dup;
++         os_android_option_cache_count++;
++         ret = value_dup;
++      } else {
++         free(name_dup);
++         free(value_dup);
++      }
++   }
++   simple_mtx_unlock(&os_android_option_cache_mtx);
++   return ret;
++}
+ #endif
+ 
+ #if DETECT_OS_WINDOWS
+diff --git a/src/util/perf/cpu_trace.h b/src/util/perf/cpu_trace.h
+index 60c0382c763ca3902ce887b87d037344a257994e..9bcbf43ff079f0c1eb5415fdec6c912219b3c697 100644
+--- a/src/util/perf/cpu_trace.h
++++ b/src/util/perf/cpu_trace.h
+@@ -149,13 +149,21 @@ _mesa_trace_scope_begin_name(bool cond, const char *name)
+    return scope;
+ }
+ 
++/* Without a trace backend the formatted name goes nowhere, and vsnprintf into a 4 KB buffer on
++ * every traced scope (texture uploads, format conversions) is pure overhead. */
++#if defined(HAVE_PERFETTO) || defined(HAVE_GPUVIS) || defined(HAVE_SYSPROF)
++#define _MESA_TRACE_HAS_BACKEND true
++#else
++#define _MESA_TRACE_HAS_BACKEND false
++#endif
++
+ __attribute__((format(printf, 2, 3)))
+ static inline struct _mesa_trace_scope
+ _mesa_trace_scope_begin(bool cond, const char *format, ...)
+ {
+-   struct _mesa_trace_scope scope = { .cond = cond };
++   struct _mesa_trace_scope scope = { .cond = cond && _MESA_TRACE_HAS_BACKEND };
+ 
+-   if (unlikely(cond)) {
++   if (unlikely(scope.cond)) {
+       char name[_MESA_TRACE_SCOPE_MAX_NAME_LENGTH];
+       va_list args;
+ 
+diff --git a/src/util/u_gralloc/u_gralloc_xclipse_dump.h b/src/util/u_gralloc/u_gralloc_xclipse_dump.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..89f986560eae8811c3d126186551febe159b609f
+--- /dev/null
++++ b/src/util/u_gralloc/u_gralloc_xclipse_dump.h
+@@ -0,0 +1,97 @@
++/*
++ * Copyright 2026 JimVulkan
++ * SPDX-License-Identifier: MIT
++ */
++
++/* Xclipse bring-up instrument, off unless `setprop debug.mesa_xclipse_hnd_dump 1`: logs a gralloc
++ * native handle once per distinct buffer -- every fd (inode, size), the ints, and the non-zero
++ * words of each small side fd (Samsung's 16 KB metadata buffer). Header-only so RADV's WSI and the
++ * EGL platform can log the same thing and be diffed. */
++
++#ifndef U_GRALLOC_XCLIPSE_DUMP_H
++#define U_GRALLOC_XCLIPSE_DUMP_H
++
++#if defined(__ANDROID__)
++
++#include <cutils/native_handle.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <sys/system_properties.h>
++#include <unistd.h>
++
++#include "util/log.h"
++
++static inline void
++u_gralloc_xclipse_dump(const char *who, const native_handle_t *h)
++{
++   static int on = -1;
++   static unsigned long long seen[32];
++   static unsigned nseen;
++
++   if (on < 0) {
++      char v[PROP_VALUE_MAX] = {0};
++      on = __system_property_get("debug.mesa_xclipse_hnd_dump", v) > 0 && v[0] == '1';
++   }
++   if (!on || !h || h->numFds < 1)
++      return;
++
++   struct stat st0 = {0};
++   fstat(h->data[0], &st0);
++   for (unsigned i = 0; i < nseen; i++)
++      if (seen[i] == (unsigned long long)st0.st_ino)
++         return;
++   if (nseen < 32)
++      seen[nseen++] = st0.st_ino;
++
++   char line[640];
++   int n = snprintf(line, sizeof(line), "[HND_DUMP:%s] numFds %d numInts %d |", who, h->numFds,
++                    h->numInts);
++   for (int i = 0; i < h->numFds && n < (int)sizeof(line) - 64; i++) {
++      struct stat st = {0};
++      fstat(h->data[i], &st);
++      n += snprintf(line + n, sizeof(line) - n, " fd%d ino %llu size %lld;", i,
++                    (unsigned long long)st.st_ino, (long long)lseek(h->data[i], 0, SEEK_END));
++   }
++   mesa_logw("%s", line);
++
++   n = snprintf(line, sizeof(line), "[HND_DUMP:%s] ints:", who);
++   for (int i = 0; i < h->numInts && n < (int)sizeof(line) - 12; i++)
++      n += snprintf(line + n, sizeof(line) - n, " %x", h->data[h->numFds + i]);
++   mesa_logw("%s", line);
++
++   for (int f = 1; f < h->numFds; f++) {
++      const off_t size = lseek(h->data[f], 0, SEEK_END);
++      if (size <= 0 || size > 65536)
++         continue;
++      const uint32_t *m = mmap(NULL, size, PROT_READ, MAP_SHARED, h->data[f], 0);
++      if (m == MAP_FAILED) {
++         mesa_logw("[HND_DUMP:%s] fd%d: mmap failed", who, f);
++         continue;
++      }
++      n = snprintf(line, sizeof(line), "[HND_DUMP:%s] fd%d words:", who, f);
++      for (off_t w = 0; w < size / 4; w++) {
++         if (!m[w])
++            continue;
++         if (n > (int)sizeof(line) - 24) {
++            mesa_logw("%s", line);
++            n = snprintf(line, sizeof(line), "[HND_DUMP:%s] fd%d words:", who, f);
++         }
++         n += snprintf(line + n, sizeof(line) - n, " %llx:%x", (unsigned long long)w * 4, m[w]);
++      }
++      mesa_logw("%s", line);
++      munmap((void *)m, size);
++   }
++}
++
++#else
++static inline void
++u_gralloc_xclipse_dump(const char *who, const void *h)
++{
++   (void)who;
++   (void)h;
++}
++#endif
++
++#endif /* U_GRALLOC_XCLIPSE_DUMP_H */
+diff --git a/src/util/u_thread.c b/src/util/u_thread.c
+index d1cf0858c618d5cbbf9e507bbfbf58372c3bfa84..2da7583ce6e6735660cb395951a6c73507c1b94c 100644
+--- a/src/util/u_thread.c
++++ b/src/util/u_thread.c
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include "util/u_thread.h"
++#include "util/u_xclipse_prof.h"
+ #include "util/perf/u_perfetto.h"
+ 
+ #include "macros.h"
+@@ -84,6 +85,9 @@ int u_thread_create(thrd_t *thrd, int (*routine)(void *), void *param)
+     * that tracking mechanism.
+     */
+    sigdelset(&new_set, SIGSEGV);
++   /* The Xclipse field profiler samples every thread with SIGPROF. */
++   if (u_xclipse_prof_armed())
++      sigdelset(&new_set, SIGPROF);
+    pthread_sigmask(SIG_BLOCK, &new_set, &saved_set);
+    ret = thrd_create(thrd, thread_routine, paramp);
+    pthread_sigmask(SIG_SETMASK, &saved_set, NULL);
+diff --git a/src/util/u_xclipse_prof.c b/src/util/u_xclipse_prof.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..eb7b2f5fc44a71aacce73c0f3166e1653106e1a5
+--- /dev/null
++++ b/src/util/u_xclipse_prof.c
+@@ -0,0 +1,574 @@
++/*
++ * Copyright 2026 JimVulkan
++ * SPDX-License-Identifier: MIT
++ */
++
++/*
++ * Xclipse field profiler: where does a real app's CPU time go, per thread, with the driver's
++ * functions named. Off unless MESA_XCLIPSE_PROF (or the property debug.mesa_xclipse_prof) is set
++ * to "<delay>[,<seconds>]": <delay> seconds after the screen is created, every thread in the
++ * process is sampled at each tick (250 Hz) of its own CPU time for <seconds> (default 20), then a
++ * helper thread writes mesa_prof_<pid>.txt into MESA_XCLIPSE_PROF_DIR, else $TMPDIR, else the app's
++ * /sdcard/Android/data/<package>/files (which an app can always write and adb can read). Each sample
++ * is the program counter plus the return addresses from the frame-pointer chain, bounded by the
++ * thread's own stack mapping; the header gives frames presented and per-thread CPU time over the
++ * window. Symbolize with tools/profsym.py.
++ *
++ * Under Wine/FEX (Winlator-style emulators) the delay can't be timed to a scene and $TMPDIR is the
++ * app's private directory, so: "t,<seconds>[,g]" arms a TRIGGERED window instead, run each time
++ * the property debug.mesa_xclipse_prof_go changes (any number of windows per process); ",g" skips
++ * the CPU sampling (no SIGPROF, only per-thread CPU time and the GPU); the property
++ * debug.mesa_xclipse_prof_dir picks the directory; and every "#" line of the report also goes to
++ * logcat (tag XPROF).
++ *
++ * Nothing here runs on a GPU-waited thread: the signal handler only stores to memory, and all
++ * file I/O happens on the helper thread.
++ */
++#if defined(__ANDROID__) && defined(__aarch64__)
++
++#include "u_xclipse_prof.h"
++
++#include <android/log.h>
++#include <dirent.h>
++#include <dlfcn.h>
++#include <pthread.h>
++#include <sched.h>
++#include <signal.h>
++#include <stdatomic.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/syscall.h>
++#include <sys/system_properties.h>
++#include <time.h>
++#include <ucontext.h>
++#include <unistd.h>
++
++#define PROF_SAMPLES (1u << 18)
++#define PROF_DEPTH 6
++#define PROF_THREADS 512
++
++struct prof_sample {
++   uintptr_t pc, ret[PROF_DEPTH];
++   int tid, cpu;
++};
++
++struct prof_stack {
++   int tid;
++   uintptr_t lo, hi;
++};
++
++struct prof_thread {
++   int tid;
++   timer_t timer;
++   bool has_timer;
++   long ticks0;
++   long long run0, runq0; /* schedstat: on-CPU and runnable-but-waiting ns */
++   char comm[32];
++};
++
++static int prof_delay = -1, prof_seconds;
++static bool prof_trigger, prof_nocpu;
++static unsigned prof_window;
++static struct prof_sample *prof_buf;
++static atomic_uint prof_n;
++static atomic_int prof_on;
++static atomic_uint prof_frames;
++static struct prof_stack prof_stacks[PROF_THREADS];
++static atomic_int prof_nstacks;
++static struct prof_thread prof_threads[PROF_THREADS];
++static int prof_nthreads;
++static atomic_llong prof_wait_ns[U_XCLIPSE_WAIT_COUNT];
++static atomic_uint prof_wait_n[U_XCLIPSE_WAIT_COUNT];
++static const char *const prof_wait_names[U_XCLIPSE_WAIT_COUNT] = {
++   "dequeueBuffer", "swap_flush_and_fence", "client_fence", "bo_idle", "tc_sync", "queue_submit",
++};
++
++static void
++prof_config(void)
++{
++   static atomic_int done;
++   if (atomic_load(&done))
++      return;
++   const char *e = getenv("MESA_XCLIPSE_PROF");
++   char v[PROP_VALUE_MAX] = {0};
++   if (!(e && e[0]) && __system_property_get("debug.mesa_xclipse_prof", v) > 0)
++      e = v;
++   if (e && e[0]) {
++      int d = -1, s = 20;
++      if (e[0] == 't') {
++         prof_trigger = true;
++         d = 0;
++         if (sscanf(e + 1, ",%d", &s) < 1 || s <= 0)
++            s = 20;
++      } else if (sscanf(e, "%d,%d", &d, &s) < 1 || s <= 0) {
++         d = -1;
++      }
++      if (d >= 0) {
++         prof_delay = d;
++         prof_seconds = s;
++         prof_nocpu = strstr(e, ",g") != NULL;
++      }
++   }
++   atomic_store(&done, 1);
++}
++
++bool
++u_xclipse_prof_armed(void)
++{
++   prof_config();
++   return prof_delay >= 0;
++}
++
++__attribute__((visibility("default"))) bool
++u_xclipse_prof_active(void)
++{
++   return atomic_load_explicit(&prof_on, memory_order_relaxed);
++}
++
++__attribute__((visibility("default"))) void
++u_xclipse_prof_wait(enum u_xclipse_wait kind, int64_t ns)
++{
++   if (kind >= U_XCLIPSE_WAIT_COUNT || !atomic_load_explicit(&prof_on, memory_order_relaxed))
++      return;
++   atomic_fetch_add_explicit(&prof_wait_ns[kind], ns, memory_order_relaxed);
++   atomic_fetch_add_explicit(&prof_wait_n[kind], 1, memory_order_relaxed);
++}
++
++static atomic_llong prof_pipe_ns, prof_pipe_max_ns;
++static atomic_uint prof_pipe_n, prof_pipe_lib_n, prof_pipe_calls;
++
++__attribute__((visibility("default"))) void
++u_xclipse_prof_pipeline(int64_t ns, unsigned count, bool library)
++{
++   if (!atomic_load_explicit(&prof_on, memory_order_relaxed))
++      return;
++   atomic_fetch_add_explicit(&prof_pipe_ns, ns, memory_order_relaxed);
++   atomic_fetch_add_explicit(library ? &prof_pipe_lib_n : &prof_pipe_n, count, memory_order_relaxed);
++   atomic_fetch_add_explicit(&prof_pipe_calls, 1, memory_order_relaxed);
++   long long cur = atomic_load_explicit(&prof_pipe_max_ns, memory_order_relaxed);
++   while (ns > cur && !atomic_compare_exchange_weak(&prof_pipe_max_ns, &cur, ns))
++      ;
++}
++
++static pthread_mutex_t prof_gpu_lock = PTHREAD_MUTEX_INITIALIZER;
++static u_xclipse_prof_gpu_fn prof_gpu_fn;
++static void *prof_gpu_data;
++
++void
++u_xclipse_prof_set_gpu_reporter(u_xclipse_prof_gpu_fn fn, void *data)
++{
++   pthread_mutex_lock(&prof_gpu_lock);
++   prof_gpu_fn = fn;
++   prof_gpu_data = data;
++   pthread_mutex_unlock(&prof_gpu_lock);
++}
++
++void
++u_xclipse_prof_frame(void)
++{
++   atomic_fetch_add_explicit(&prof_frames, 1, memory_order_relaxed);
++}
++
++unsigned
++u_xclipse_prof_frames(void)
++{
++   return atomic_load_explicit(&prof_frames, memory_order_relaxed);
++}
++
++static void
++prof_handler(int sig, siginfo_t *si, void *uc_)
++{
++   (void)sig;
++   (void)si;
++   if (!atomic_load_explicit(&prof_on, memory_order_relaxed))
++      return;
++   const unsigned i = atomic_fetch_add_explicit(&prof_n, 1, memory_order_relaxed);
++   if (i >= PROF_SAMPLES)
++      return;
++   const ucontext_t *uc = uc_;
++   struct prof_sample *s = &prof_buf[i];
++   const int tid = (int)syscall(SYS_gettid);
++   s->pc = uc->uc_mcontext.pc;
++   s->tid = tid;
++   s->cpu = sched_getcpu();
++
++   uintptr_t lo = 0, hi = 0;
++   const int ns = atomic_load_explicit(&prof_nstacks, memory_order_acquire);
++   for (int k = 0; k < ns; k++) {
++      if (prof_stacks[k].tid == tid) {
++         lo = prof_stacks[k].lo;
++         hi = prof_stacks[k].hi;
++         break;
++      }
++   }
++   uintptr_t fp = uc->uc_mcontext.regs[29], floor = uc->uc_mcontext.sp;
++   if (floor < lo)
++      floor = lo;
++   for (int d = 0; d < PROF_DEPTH; d++) {
++      s->ret[d] = 0;
++      /* Only ever read inside this thread's own stack mapping, above the current frame. JIT code
++       * leaves garbage in x29: compare against hi - 16 so a pointer near the top of the address
++       * space can't wrap past the check. */
++      if (!hi || hi < 16 || (fp & 7) || fp < floor || fp > hi - 16)
++         continue;
++      const uintptr_t *fr = (const uintptr_t *)fp;
++      s->ret[d] = fr[1];
++      floor = fp + 16;
++      fp = fr[0];
++   }
++}
++
++/* Thread stacks from /proc/self/maps: bionic names them "[anon:stack_and_tls:<tid>]", the main
++ * thread's is "[stack]". */
++static void
++prof_scan_stacks(void)
++{
++   FILE *f = fopen("/proc/self/maps", "r");
++   if (!f)
++      return;
++   char line[512];
++   const int pid = getpid();
++   while (fgets(line, sizeof(line), f)) {
++      unsigned long lo, hi;
++      if (sscanf(line, "%lx-%lx", &lo, &hi) != 2)
++         continue;
++      int tid = 0;
++      const char *p = strstr(line, "[anon:stack_and_tls:");
++      if (p)
++         tid = atoi(p + strlen("[anon:stack_and_tls:"));
++      else if (strstr(line, "[stack]"))
++         tid = pid;
++      if (tid <= 0)
++         continue;
++      const int ns = atomic_load(&prof_nstacks);
++      bool known = false;
++      for (int k = 0; k < ns; k++)
++         known |= prof_stacks[k].tid == tid;
++      if (known || ns == PROF_THREADS)
++         continue;
++      prof_stacks[ns].tid = tid;
++      prof_stacks[ns].lo = lo;
++      prof_stacks[ns].hi = hi;
++      atomic_store_explicit(&prof_nstacks, ns + 1, memory_order_release);
++   }
++   fclose(f);
++}
++
++static long
++prof_thread_ticks(int tid, char *comm, size_t comm_size)
++{
++   char path[64], buf[512];
++   snprintf(path, sizeof(path), "/proc/self/task/%d/stat", tid);
++   FILE *f = fopen(path, "r");
++   if (!f)
++      return -1;
++   const size_t len = fread(buf, 1, sizeof(buf) - 1, f);
++   fclose(f);
++   buf[len] = 0;
++   char *open = strchr(buf, '('), *close = strrchr(buf, ')');
++   if (!open || !close)
++      return -1;
++   if (comm) {
++      size_t n = close - open - 1;
++      if (n >= comm_size)
++         n = comm_size - 1;
++      memcpy(comm, open + 1, n);
++      comm[n] = 0;
++      for (char *q = comm; *q; q++)
++         if (*q == ' ')
++            *q = '_';
++   }
++   /* Fields after ')': state is field 3, utime 14, stime 15. */
++   char *save = NULL, *tok = strtok_r(close + 1, " ", &save);
++   long ticks = 0;
++   for (int k = 0; tok && k <= 12; k++, tok = strtok_r(NULL, " ", &save))
++      if (k == 11 || k == 12)
++         ticks += strtol(tok, NULL, 10);
++   return ticks;
++}
++
++static bool
++prof_schedstat(int tid, long long *run, long long *runq)
++{
++   char path[64];
++   snprintf(path, sizeof(path), "/proc/self/task/%d/schedstat", tid);
++   FILE *f = fopen(path, "r");
++   if (!f)
++      return false;
++   const bool ok = fscanf(f, "%lld %lld", run, runq) == 2;
++   fclose(f);
++   return ok;
++}
++
++static void
++prof_scan_threads(void)
++{
++   DIR *d = opendir("/proc/self/task");
++   if (!d)
++      return;
++   struct dirent *e;
++   while ((e = readdir(d))) {
++      const int tid = atoi(e->d_name);
++      if (tid <= 0 || prof_nthreads == PROF_THREADS)
++         continue;
++      bool known = false;
++      for (int k = 0; k < prof_nthreads; k++)
++         known |= prof_threads[k].tid == tid;
++      if (known)
++         continue;
++      struct prof_thread *t = &prof_threads[prof_nthreads++];
++      t->tid = tid;
++      t->ticks0 = prof_thread_ticks(tid, NULL, 0);
++      if (!prof_schedstat(tid, &t->run0, &t->runq0))
++         t->run0 = t->runq0 = -1;
++      /* MAKE_THREAD_CPUCLOCK(tid, CPUCLOCK_SCHED) */
++      const clockid_t clk = (clockid_t)((~(unsigned)tid << 3) | 6);
++      struct sigevent ev;
++      memset(&ev, 0, sizeof(ev));
++      ev.sigev_notify = SIGEV_THREAD_ID;
++      ev.sigev_signo = SIGPROF;
++      ev._sigev_un._tid = tid;
++      if (!prof_nocpu && timer_create(clk, &ev, &t->timer) == 0) {
++         struct itimerspec it = {{0, 4000000}, {0, 4000000}};
++         timer_settime(t->timer, 0, &it, NULL);
++         t->has_timer = true;
++      }
++   }
++   closedir(d);
++}
++
++static FILE *
++prof_open(char *path, size_t path_size)
++{
++   char pkg[256] = {0}, propdir[PROP_VALUE_MAX] = {0};
++   __system_property_get("debug.mesa_xclipse_prof_dir", propdir);
++   const char *dirs[5] = {getenv("MESA_XCLIPSE_PROF_DIR"), propdir, getenv("TMPDIR"), NULL,
++                          "/data/local/tmp"};
++   /* An app launched without an environment (Eden, any APK) still has its own external files
++    * directory: the process name is the package, up to a ':' for secondary processes. */
++   FILE *c = fopen("/proc/self/cmdline", "r");
++   if (c) {
++      if (fgets(pkg, sizeof(pkg), c)) {
++         char *colon = strchr(pkg, ':');
++         if (colon)
++            *colon = 0;
++      }
++      fclose(c);
++   }
++   char appdir[320];
++   if (pkg[0] && strchr(pkg, '.')) {
++      snprintf(appdir, sizeof(appdir), "/sdcard/Android/data/%s/files", pkg);
++      dirs[3] = appdir;
++   }
++   for (int i = 0; i < 5; i++) {
++      if (!dirs[i] || !dirs[i][0])
++         continue;
++      snprintf(path, path_size, "%s/mesa_prof_%d_%u.txt", dirs[i], getpid(), prof_window);
++      FILE *f = fopen(path, "w");
++      if (f)
++         return f;
++   }
++   return NULL;
++}
++
++static void
++prof_write(double seconds, unsigned frames)
++{
++   char *hdr = NULL;
++   size_t hdr_len = 0;
++   FILE *f = open_memstream(&hdr, &hdr_len);
++   if (!f)
++      return;
++   fprintf(f, "# window %u seconds %.2f frames %u fps %.1f clk_tck %ld\n", prof_window, seconds,
++           frames, frames / seconds, sysconf(_SC_CLK_TCK));
++   for (int k = 0; k < prof_nthreads; k++) {
++      struct prof_thread *t = &prof_threads[k];
++      strcpy(t->comm, "?");
++      const long t1 = prof_thread_ticks(t->tid, t->comm, sizeof(t->comm));
++      long long run1 = -1, runq1 = -1;
++      prof_schedstat(t->tid, &run1, &runq1);
++      if (t1 >= 0 && t->ticks0 >= 0 && t1 > t->ticks0)
++         fprintf(f, "# thread %d %s cpu_ticks %ld run_ms %lld runq_ms %lld\n", t->tid, t->comm,
++                 t1 - t->ticks0, t->run0 >= 0 && run1 >= 0 ? (run1 - t->run0) / 1000000 : -1,
++                 t->runq0 >= 0 && runq1 >= 0 ? (runq1 - t->runq0) / 1000000 : -1);
++   }
++   /* Give the last IBs of the window time to retire, then ask the driver. */
++   usleep(200000);
++   pthread_mutex_lock(&prof_gpu_lock);
++   if (prof_gpu_fn)
++      prof_gpu_fn(prof_gpu_data, f);
++   pthread_mutex_unlock(&prof_gpu_lock);
++   for (int k = 0; k < U_XCLIPSE_WAIT_COUNT; k++)
++      fprintf(f, "# wait %s ms %lld count %u\n", prof_wait_names[k],
++              (long long)atomic_load(&prof_wait_ns[k]) / 1000000, atomic_load(&prof_wait_n[k]));
++   fprintf(f, "# pipelines created %u, libraries %u, in %u calls: %lld ms total, longest %lld ms\n",
++           atomic_load(&prof_pipe_n), atomic_load(&prof_pipe_lib_n), atomic_load(&prof_pipe_calls),
++           (long long)atomic_load(&prof_pipe_ns) / 1000000, (long long)atomic_load(&prof_pipe_max_ns) / 1000000);
++   fclose(f);
++
++   /* The summary to logcat, which adb can read whatever the app may write. */
++   for (char *line = hdr, *nl; line && *line; line = nl ? nl + 1 : NULL) {
++      nl = strchr(line, '\n');
++      if (nl)
++         *nl = 0;
++      __android_log_print(ANDROID_LOG_INFO, "XPROF", "%s", line);
++      if (nl)
++         *nl = '\n';
++   }
++
++   char path[512];
++   f = prof_open(path, sizeof(path));
++   if (!f) {
++      free(hdr);
++      return;
++   }
++   fwrite(hdr, 1, hdr_len, f);
++   free(hdr);
++   /* Executable mappings, so samples in code dladdr does not know (Wine's PE images: DXVK, the
++    * game, FEX) can be attributed offline. */
++   FILE *maps = fopen("/proc/self/maps", "r");
++   if (maps) {
++      char line[512];
++      while (fgets(line, sizeof(line), maps))
++         if (strstr(line, " r-xp ") || strstr(line, " r-x"))
++            fprintf(f, "# map %s", line);
++      fclose(maps);
++   }
++   unsigned n = atomic_load(&prof_n);
++   if (n > PROF_SAMPLES)
++      n = PROF_SAMPLES;
++   for (unsigned i = 0; i < n; i++) {
++      const struct prof_sample *s = &prof_buf[i];
++      const char *comm = "?";
++      for (int k = 0; k < prof_nthreads; k++)
++         if (prof_threads[k].tid == s->tid) {
++            comm = prof_threads[k].comm;
++            break;
++         }
++      fprintf(f, "%d %d %s", s->tid, s->cpu, comm);
++      for (int d = -1; d < PROF_DEPTH; d++) {
++         if (d >= 0 && !s->ret[d])
++            break;
++         const uintptr_t a = d < 0 ? s->pc : s->ret[d] - 4; /* the call site */
++         Dl_info di;
++         if (dladdr((void *)a, &di) && di.dli_fname)
++            fprintf(f, " %s 0x%lx", di.dli_fname, (unsigned long)(a - (uintptr_t)di.dli_fbase));
++         else
++            fprintf(f, " ? 0x%lx", (unsigned long)a);
++      }
++      fputc('\n', f);
++   }
++   fclose(f);
++   __android_log_print(ANDROID_LOG_INFO, "XPROF", "# written %s", path);
++}
++
++static double
++prof_now(void)
++{
++   struct timespec t;
++   clock_gettime(CLOCK_MONOTONIC, &t);
++   return t.tv_sec + t.tv_nsec / 1e9;
++}
++
++static void
++prof_run_window(void)
++{
++   prof_window++;
++   prof_nthreads = 0;
++   atomic_store(&prof_n, 0);
++   for (int k = 0; k < U_XCLIPSE_WAIT_COUNT; k++) {
++      atomic_store(&prof_wait_ns[k], 0);
++      atomic_store(&prof_wait_n[k], 0);
++   }
++   atomic_store(&prof_pipe_ns, 0);
++   atomic_store(&prof_pipe_max_ns, 0);
++   atomic_store(&prof_pipe_n, 0);
++   atomic_store(&prof_pipe_lib_n, 0);
++   atomic_store(&prof_pipe_calls, 0);
++   prof_scan_stacks();
++   const unsigned f0 = atomic_load(&prof_frames);
++   const double t0 = prof_now();
++   atomic_store(&prof_on, 1);
++   while (prof_now() - t0 < prof_seconds) {
++      prof_scan_stacks();
++      prof_scan_threads();
++      usleep(250000);
++   }
++   atomic_store(&prof_on, 0);
++   const double seconds = prof_now() - t0;
++   const unsigned frames = atomic_load(&prof_frames) - f0;
++   for (int k = 0; k < prof_nthreads; k++)
++      if (prof_threads[k].has_timer) {
++         timer_delete(prof_threads[k].timer);
++         prof_threads[k].has_timer = false;
++      }
++   prof_write(seconds, frames);
++}
++
++static void *
++prof_thread_main(void *arg)
++{
++   (void)arg;
++   if (!prof_trigger) {
++      sleep(prof_delay);
++      prof_run_window();
++      return NULL;
++   }
++   char last[PROP_VALUE_MAX] = {0};
++   __system_property_get("debug.mesa_xclipse_prof_go", last);
++   __android_log_print(ANDROID_LOG_INFO, "XPROF",
++                       "# armed pid %d: changing debug.mesa_xclipse_prof_go runs a %d s window%s",
++                       getpid(), prof_seconds, prof_nocpu ? " (GPU and thread times only)" : "");
++   for (;;) {
++      usleep(250000);
++      char v[PROP_VALUE_MAX] = {0};
++      __system_property_get("debug.mesa_xclipse_prof_go", v);
++      if (strcmp(v, last)) {
++         strcpy(last, v);
++         prof_run_window();
++      }
++   }
++   return NULL;
++}
++
++void
++u_xclipse_prof_start(void)
++{
++   static atomic_int started;
++   if (!u_xclipse_prof_armed() || atomic_exchange(&started, 1))
++      return;
++
++   /* Never take SIGPROF from someone else (a profiler already attached): then measure without
++    * CPU samples. */
++   struct sigaction old;
++   if (sigaction(SIGPROF, NULL, &old) || (old.sa_handler != SIG_DFL && old.sa_handler != SIG_IGN))
++      prof_nocpu = true;
++
++   prof_buf = calloc(prof_nocpu ? 1 : PROF_SAMPLES, sizeof(*prof_buf));
++   if (!prof_buf)
++      return;
++   if (!prof_nocpu) {
++      struct sigaction sa;
++      memset(&sa, 0, sizeof(sa));
++      sa.sa_sigaction = prof_handler;
++      sa.sa_flags = SA_SIGINFO | SA_RESTART;
++      sigemptyset(&sa.sa_mask);
++      sigaction(SIGPROF, &sa, NULL);
++   }
++
++   /* The helper samples nothing itself. */
++   sigset_t all, saved;
++   sigfillset(&all);
++   pthread_sigmask(SIG_BLOCK, &all, &saved);
++   pthread_t th;
++   pthread_attr_t attr;
++   pthread_attr_init(&attr);
++   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
++   pthread_create(&th, &attr, prof_thread_main, NULL);
++   pthread_attr_destroy(&attr);
++   pthread_sigmask(SIG_SETMASK, &saved, NULL);
++}
++
++#endif
+diff --git a/src/util/u_xclipse_prof.h b/src/util/u_xclipse_prof.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a49f91719b8b0505640add0c2752767d57f5d90e
+--- /dev/null
++++ b/src/util/u_xclipse_prof.h
+@@ -0,0 +1,58 @@
++/*
++ * Copyright 2026 JimVulkan
++ * SPDX-License-Identifier: MIT
++ */
++
++/* Xclipse field profiler (Android, off by default). See u_xclipse_prof.c. */
++#ifndef U_XCLIPSE_PROF_H
++#define U_XCLIPSE_PROF_H
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Where a thread blocked, summed over the sampling window. */
++enum u_xclipse_wait {
++   U_XCLIPSE_WAIT_DEQUEUE,      /* ANativeWindow_dequeueBuffer (EGL) */
++   U_XCLIPSE_WAIT_SWAP,         /* whole eglSwapBuffers (EGL) */
++   U_XCLIPSE_WAIT_CLIENT_FENCE, /* glClientWaitSync / glFinish style fence waits */
++   U_XCLIPSE_WAIT_BO,           /* waiting for a buffer to go idle (maps) */
++   U_XCLIPSE_WAIT_TC_SYNC,      /* the app thread waiting for the driver thread */
++   U_XCLIPSE_WAIT_SUBMIT,       /* inside the driver's queue submit (Vulkan), ioctl included */
++   U_XCLIPSE_WAIT_COUNT,
++};
++
++#if defined(__ANDROID__) && defined(__aarch64__)
++void u_xclipse_prof_start(void);
++void u_xclipse_prof_frame(void);
++/* Frames presented so far (for drivers that tag GPU work with a frame). */
++unsigned u_xclipse_prof_frames(void);
++bool u_xclipse_prof_armed(void);
++/* True only while sampling; time a wait only then. */
++bool u_xclipse_prof_active(void);
++void u_xclipse_prof_wait(enum u_xclipse_wait kind, int64_t ns);
++/* Pipeline creation inside the window (the driver's CreateGraphics/ComputePipelines). */
++void u_xclipse_prof_pipeline(int64_t ns, unsigned count, bool library);
++/* The driver writes its GPU lines ("# gpu ...", "# pass ...") into the report, from the helper
++ * thread after the window. */
++typedef void (*u_xclipse_prof_gpu_fn)(void *data, FILE *f);
++void u_xclipse_prof_set_gpu_reporter(u_xclipse_prof_gpu_fn fn, void *data);
++#else
++static inline void u_xclipse_prof_start(void) {}
++static inline void u_xclipse_prof_frame(void) {}
++static inline unsigned u_xclipse_prof_frames(void) { return 0; }
++static inline bool u_xclipse_prof_armed(void) { return false; }
++static inline bool u_xclipse_prof_active(void) { return false; }
++static inline void u_xclipse_prof_wait(enum u_xclipse_wait kind, int64_t ns) {}
++static inline void u_xclipse_prof_pipeline(int64_t ns, unsigned count, bool library) {}
++#endif
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/src/vulkan/runtime/meson.build b/src/vulkan/runtime/meson.build
+index 7da99c886ea4dce01ff5c74cb820101009d031f3..647f0e285be04efcf2a1b537eb9e3d6caae0d4ce 100644
+--- a/src/vulkan/runtime/meson.build
++++ b/src/vulkan/runtime/meson.build
+@@ -44,6 +44,7 @@ vulkan_lite_runtime_files = files(
+   'vk_sync_timeline.c',
+   'vk_synchronization.c',
+   'vk_video.c',
++  'vk_xclipse_perf.c',
+   'vk_ycbcr_conversion.c',
+ )
+ 
+diff --git a/src/vulkan/runtime/vk_android.c b/src/vulkan/runtime/vk_android.c
+index fd9ee5d215e550d82be014cc12eda89d772b568a..4c6521be2cd512fce60c140ee49f40f08c267f44 100644
+--- a/src/vulkan/runtime/vk_android.c
++++ b/src/vulkan/runtime/vk_android.c
+@@ -189,6 +189,54 @@ vk_gralloc_to_drm_explicit_layout(
+    return VK_SUCCESS;
+ }
+ 
++/* The dma-buf is not always the handle's first fd: MediaTek's ARM gralloc handle carries three,
++ * the first is -1 and the buffer is the second. The gralloc backend that parsed the handle knows
++ * which, so ask it, and fall back to the largest fd.
++ */
++int
++vk_android_native_handle_dma_buf_fd(const struct native_handle *handle,
++                                    int hal_format, int pixel_stride)
++{
++   assert(handle && handle->numFds > 0);
++   struct u_gralloc *gralloc = vk_android_get_ugralloc();
++   if (gralloc) {
++      struct u_gralloc_buffer_handle gr_handle = {
++         .handle = handle,
++         .hal_format = hal_format,
++         .pixel_stride = pixel_stride,
++      };
++      struct u_gralloc_buffer_basic_info info = {0};
++      if (u_gralloc_get_buffer_basic_info(gralloc, &gr_handle, &info) == 0 &&
++          info.fds[0] > 0)
++         return info.fds[0];
++   }
++   /* No backend parsed it: the largest fd, which on MediaTek is not the first. */
++   int fd = handle->data[0];
++   off_t best = 0;
++   for (int i = 0; i < handle->numFds; i++) {
++      if (handle->data[i] < 0)
++         continue;
++      const off_t sz = lseek(handle->data[i], 0, SEEK_END);
++      lseek(handle->data[i], 0, SEEK_SET);
++      if (sz > best) {
++         best = sz;
++         fd = handle->data[i];
++      }
++   }
++   return fd;
++}
++
++#if ANDROID_API_LEVEL >= 26
++int
++vk_android_ahb_dma_buf_fd(const struct AHardwareBuffer *ahb)
++{
++   AHardwareBuffer_Desc desc;
++   AHardwareBuffer_describe(ahb, &desc);
++   return vk_android_native_handle_dma_buf_fd(
++      AHardwareBuffer_getNativeHandle(ahb), desc.format, desc.stride);
++}
++#endif
++
+ VkResult
+ vk_android_import_anb_memory(struct vk_device *device,
+                              struct vk_image *image,
+@@ -197,7 +245,8 @@ vk_android_import_anb_memory(struct vk_device *device,
+ {
+    assert(anb && anb->handle && anb->handle->numFds > 0);
+ 
+-   int dma_buf_fd = anb->handle->data[0];
++   int dma_buf_fd =
++      vk_android_native_handle_dma_buf_fd(anb->handle, anb->format, anb->stride);
+ 
+    /* Query image memory requirements for size and supported memory types */
+    VkMemoryRequirements mem_reqs;
+@@ -787,7 +836,8 @@ vk_image_usage_to_ahb_usage(const VkImageCreateFlags2KHR vk_create,
+ static bool
+ vk_ahb_probe_format(VkFormat vk_format,
+                     VkImageCreateFlags vk_create,
+-                    VkImageUsageFlags vk_usage)
++                    VkImageUsageFlags vk_usage,
++                    uint64_t extra_usage)
+ {
+    const uint32_t ahb_format = vk_image_format_to_ahb_format(vk_format);
+    if (!ahb_format)
+@@ -798,7 +848,7 @@ vk_ahb_probe_format(VkFormat vk_format,
+       .height = 16,
+       .layers = 1,
+       .format = ahb_format,
+-      .usage = vk_image_usage_to_ahb_usage(vk_create, vk_usage),
++      .usage = vk_image_usage_to_ahb_usage(vk_create, vk_usage) | extra_usage,
+    };
+ #if ANDROID_API_LEVEL >= 29
+    return AHardwareBuffer_isSupported(&desc);
+@@ -841,7 +891,8 @@ vk_alloc_ahardware_buffer(const VkMemoryAllocateInfo *pAllocateInfo)
+       layers = image->array_layers;
+       format = image->ahb_format;
+       usage = vk_image_usage_to_ahb_usage(image->create_flags,
+-                                          image->usage);
++                                          image->usage) |
++              image->base.device->physical->android_ahb_image_usage;
+    } else {
+       /* AHB export allocation for VkBuffer requires a valid allocationSize */
+       assert(pAllocateInfo->allocationSize);
+@@ -912,6 +963,22 @@ get_ahb_buffer_format_properties2(
+ 
+    p->format = vk_ahb_format_to_image_format(desc.format);
+ 
++   /* An allocator may store a BGRA buffer as RGBA: MediaTek's ARM gralloc does for GPU-only
++    * (AFBC) buffers, where only the component order in the descriptor tells them apart. Report
++    * the format the buffer is stored in, as the vendor driver there does. */
++   if (p->format == VK_FORMAT_B8G8R8A8_UNORM && vk_android_get_ugralloc()) {
++      struct u_gralloc_buffer_handle bgra_handle = {
++         .handle = AHardwareBuffer_getNativeHandle(buffer),
++         .pixel_stride = desc.stride,
++         .hal_format = desc.format,
++      };
++      struct u_gralloc_buffer_basic_info bgra_info = {0};
++      if (u_gralloc_get_buffer_basic_info(vk_android_get_ugralloc(), &bgra_handle,
++                                          &bgra_info) == 0 &&
++          bgra_info.drm_fourcc == DRM_FORMAT_ABGR8888)
++         p->format = VK_FORMAT_R8G8B8A8_UNORM;
++   }
++
+    VkFormat external_format = p->format;
+ 
+    if (p->format != VK_FORMAT_UNDEFINED)
+@@ -1086,15 +1153,14 @@ vk_common_GetAndroidHardwareBufferPropertiesANDROID(
+       }
+    }
+ 
+-   const native_handle_t *handle = AHardwareBuffer_getNativeHandle(buffer);
+-   assert(handle && handle->numFds > 0);
+-   pProperties->allocationSize = lseek(handle->data[0], 0, SEEK_END);
++   const int dma_buf_fd = vk_android_ahb_dma_buf_fd(buffer);
++   pProperties->allocationSize = lseek(dma_buf_fd, 0, SEEK_END);
+ 
+    VkMemoryFdPropertiesKHR fd_props = {
+       .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR,
+    };
+    result = device->dispatch_table.GetMemoryFdPropertiesKHR(
+-      device_h, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, handle->data[0],
++      device_h, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, dma_buf_fd,
+       &fd_props);
+    if (result != VK_SUCCESS)
+       return result;
+@@ -1145,7 +1211,8 @@ vk_android_get_ahb_image_properties(
+                        "type (%u) unsupported for AHB", info->type);
+    }
+ 
+-   if (!vk_ahb_probe_format(info->format, info->flags, info->usage)) {
++   if (!vk_ahb_probe_format(info->format, info->flags, info->usage,
++                            pdevice->android_ahb_image_usage)) {
+       return vk_errorf(
+          pdevice, VK_ERROR_FORMAT_NOT_SUPPORTED,
+          "format (%u) flags (0x%x) usage (0x%x) unsupported for AHB",
+@@ -1174,7 +1241,8 @@ vk_android_get_ahb_image_properties(
+       VkImageUsageFlags2KHR image_usage = vk_image_format_info_2_usage(info);
+ 
+       ahb_usage->androidHardwareBufferUsage =
+-         vk_image_usage_to_ahb_usage(image_flags, image_usage);
++         vk_image_usage_to_ahb_usage(image_flags, image_usage) |
++         pdevice->android_ahb_image_usage;
+    }
+ 
+    return VK_SUCCESS;
+diff --git a/src/vulkan/runtime/vk_android.h b/src/vulkan/runtime/vk_android.h
+index 8dc990a0e533d755d6126e335e6672b8c1931623..133c7f09feac317453c606d1904f38bceafef714 100644
+--- a/src/vulkan/runtime/vk_android.h
++++ b/src/vulkan/runtime/vk_android.h
+@@ -42,6 +42,15 @@ struct vk_image;
+ 
+ struct u_gralloc *vk_android_get_ugralloc(void);
+ 
++struct native_handle;
++int vk_android_native_handle_dma_buf_fd(const struct native_handle *handle,
++                                        int hal_format, int pixel_stride);
++
++#if ANDROID_API_LEVEL >= 26
++struct AHardwareBuffer;
++int vk_android_ahb_dma_buf_fd(const struct AHardwareBuffer *ahb);
++#endif
++
+ VkResult vk_android_import_anb(struct vk_device *device,
+                                const VkImageCreateInfo *pCreateInfo,
+                                const VkAllocationCallbacks *alloc,
+diff --git a/src/vulkan/runtime/vk_device.h b/src/vulkan/runtime/vk_device.h
+index fb6221ad9de34cc641c27da1bfe5bf7eca6183e4..823cc54b757a866a177dedf99057afc4f051f710 100644
+--- a/src/vulkan/runtime/vk_device.h
++++ b/src/vulkan/runtime/vk_device.h
+@@ -236,6 +236,12 @@ struct vk_device {
+                                   uint32_t signal_count,
+                                   const struct vk_sync_signal *signals);
+ 
++   /* Wait for an imported sync_file to signal on the CPU before handing it to the kernel. Only for
++    * kernels that cannot take a foreign dma_fence as a dependency (Xclipse 920, Samsung sgpu):
++    * everywhere else it makes every present wait for the whole frame on the CPU.
++    */
++   bool sync_file_import_cpu_wait;
++
+    /* Set by vk_device_set_drm_fd() */
+    struct util_sync_provider *sync;
+ 
+diff --git a/src/vulkan/runtime/vk_drm_syncobj.c b/src/vulkan/runtime/vk_drm_syncobj.c
+index 57de98eaffb0994f2fa2af8ca68343840fc45b7a..21f01370f2b2f26a6562248e52942de4e6b731d5 100644
+--- a/src/vulkan/runtime/vk_drm_syncobj.c
++++ b/src/vulkan/runtime/vk_drm_syncobj.c
+@@ -208,25 +208,37 @@ vk_drm_syncobj_reset_many(struct vk_device *device,
+    return VK_SUCCESS;
+ }
+ 
++/* Wait until the syncobj has a fence -- not until it signals.
++ *
++ * On the binary wait ioctl WAIT_FOR_SUBMIT alone also waits for the fence to SIGNAL, so using it
++ * as a materialization check made every sync file export (one per present) wait for the GPU to
++ * finish. WAIT_AVAILABLE returns once the fence exists, and only the timeline ioctl takes it
++ * (point 0 is the binary payload). Kernels without it fall back to the full wait. */
++static int
++syncobj_wait_materialized(struct vk_device *device, uint32_t *handle, uint64_t abs_timeout_ns)
++{
++   if (device->sync->timeline_wait) {
++      uint64_t point = 0;
++      errno = 0;
++      int err = device->sync->timeline_wait(device->sync, handle, &point, 1, abs_timeout_ns,
++                                            DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT |
++                                               DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
++                                            NULL /* first_signaled */);
++      if (err != -EINVAL && err != -EOPNOTSUPP && errno != EINVAL && errno != EOPNOTSUPP)
++         return err;
++   }
++   return device->sync->wait(device->sync, handle, 1, abs_timeout_ns,
++                             DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL /* first_signaled */);
++}
++
+ static VkResult
+ sync_has_sync_file(struct vk_device *device, struct vk_sync *sync)
+ {
+    uint32_t handle = to_drm_syncobj(sync)->syncobj;
+ 
+-   int fd = -1;
+-   int err = device->sync->export_sync_file(device->sync, handle, &fd);
+-   if (!err) {
+-      close(fd);
+-      return VK_SUCCESS;
+-   }
+-
+-   /* On the off chance the sync_file export repeatedly fails for some
+-    * unexpected reason, we want to ensure this function will return success
+-    * eventually.  Do a zero-time syncobj wait if the export failed.
+-    */
+-   err = device->sync->wait(device->sync, &handle, 1, 0 /* timeout */,
+-                            DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
+-                            NULL /* first_signaled */);
++   /* Xclipse 920 (Samsung sgpu): exporting a sync file from an unmaterialized syncobj hard-locks
++    * the kernel, so probe materialization with a zero-time wait instead. */
++   int err = syncobj_wait_materialized(device, &handle, 0 /* timeout */);
+    if (!err) {
+       return VK_SUCCESS;
+    } else if (errno == ETIME) {
+@@ -408,6 +420,13 @@ vk_drm_syncobj_import_sync_file(struct vk_device *device,
+ {
+    struct vk_drm_syncobj *sobj = to_drm_syncobj(sync);
+ 
++   /* Xclipse 920 (Samsung sgpu): foreign dma_fences imported as submit dependencies can lock up the
++    * kernel at first present. CPU-wait the sync_file before importing (up to 3 s); on timeout
++    * import anyway. Only where the driver asks for it: on the Mali kbase path this made the
++    * present of every frame wait for the GPU to finish it (see vk_device::sync_file_import_cpu_wait). */
++   if (sync_file >= 0 && device->sync_file_import_cpu_wait)
++      sync_wait(sync_file, 3000 /* ms */);
++
+    int err = device->sync->import_sync_file(device->sync, sobj->syncobj, sync_file);
+    if (err) {
+       return vk_errorf(device, VK_ERROR_UNKNOWN,
+@@ -424,6 +443,19 @@ vk_drm_syncobj_export_sync_file(struct vk_device *device,
+ {
+    struct vk_drm_syncobj *sobj = to_drm_syncobj(sync);
+ 
++   /* Xclipse 920 (Samsung sgpu): exporting a sync file from a syncobj whose fence is not yet
++    * materialized crashes the kernel (whole phone). Wait for materialization before exporting; on
++    * timeout fail the export instead of exporting anyway. */
++   {
++      uint64_t abs_timeout_ns = os_time_get_absolute_timeout(5ull * 1000 * 1000 * 1000 /* 5s */);
++      int werr = syncobj_wait_materialized(device, &sobj->syncobj, abs_timeout_ns);
++      if (werr) {
++         return vk_errorf(device, VK_ERROR_UNKNOWN,
++                          "sync_file export refused: fence not materialized after 5s "
++                          "(exporting would hard-lock the sgpu kernel)");
++      }
++   }
++
+    int err = device->sync->export_sync_file(device->sync, sobj->syncobj, sync_file);
+    if (err) {
+       return vk_errorf(device, VK_ERROR_UNKNOWN,
+diff --git a/src/vulkan/runtime/vk_fence.c b/src/vulkan/runtime/vk_fence.c
+index 8e43ea09e10e095882d79481cc7f53f57830f6ac..53c592a79832d78383efadb71bca411ebeb984f2 100644
+--- a/src/vulkan/runtime/vk_fence.c
++++ b/src/vulkan/runtime/vk_fence.c
+@@ -35,6 +35,8 @@
+ #include "vk_log.h"
+ #include "vk_physical_device.h"
+ #include "vk_util.h"
++#include "vk_xclipse_perf.h"
++#include "util/u_xclipse_prof.h"
+ 
+ static VkExternalFenceHandleTypeFlags
+ vk_sync_fence_import_types(const struct vk_sync_type *type)
+@@ -279,9 +281,19 @@ vk_common_WaitForFences(VkDevice _device,
+    if (!waitAll)
+       wait_flags |= VK_SYNC_WAIT_ANY;
+ 
++   /* Perf accounting: time blocked on the GPU (GPU-limited vs app-CPU-limited). Off by default. */
++   const bool xperf = vk_xclipse_perf_enabled();
++   const bool xprof = u_xclipse_prof_active();
++   const uint64_t xperf_t0 = xperf || xprof ? os_time_get_nano() : 0;
++
+    VkResult result = vk_sync_wait_many(device, fenceCount, waits,
+                                        wait_flags, abs_timeout_ns);
+ 
++   if (xperf)
++      vk_xclipse_perf_wait(os_time_get_nano() - xperf_t0);
++   if (xprof)
++      u_xclipse_prof_wait(U_XCLIPSE_WAIT_CLIENT_FENCE, os_time_get_nano() - xperf_t0);
++
+    STACK_ARRAY_FINISH(waits);
+ 
+    VkResult device_status = vk_device_check_status(device);
+diff --git a/src/vulkan/runtime/vk_graphics_state.c b/src/vulkan/runtime/vk_graphics_state.c
+index 990c3d5f3781db770aff201834fc2b5be834b0d2..2541308acc5c2b469a6ef5d35ef488f560a4a2b8 100644
+--- a/src/vulkan/runtime/vk_graphics_state.c
++++ b/src/vulkan/runtime/vk_graphics_state.c
+@@ -517,6 +517,24 @@ vk_viewport_state_init(struct vk_viewport_state *vp,
+          vp->depth_clip_negative_one_to_one = vp_dcc_info->negativeOneToOne;
+    }
+ 
++   /* VK_NV_viewport_swizzle. There is no dynamic state for this in RADV -- the
++    * swizzle is compiled into the last pre-rasterization stage.
++    */
++   const VkPipelineViewportSwizzleStateCreateInfoNV *vp_sw_info =
++      vk_find_struct_const(vp_info->pNext,
++                           PIPELINE_VIEWPORT_SWIZZLE_STATE_CREATE_INFO_NV);
++   if (vp_sw_info != NULL && vp_sw_info->viewportCount > 0) {
++      assert(vp_sw_info->viewportCount <= MESA_VK_MAX_VIEWPORTS);
++      vp->swizzle_count = MIN2(vp_sw_info->viewportCount, MESA_VK_MAX_VIEWPORTS);
++
++      for (uint32_t i = 0; i < vp->swizzle_count; i++) {
++         vp->swizzles[i][0] = vp_sw_info->pViewportSwizzles[i].x;
++         vp->swizzles[i][1] = vp_sw_info->pViewportSwizzles[i].y;
++         vp->swizzles[i][2] = vp_sw_info->pViewportSwizzles[i].z;
++         vp->swizzles[i][3] = vp_sw_info->pViewportSwizzles[i].w;
++      }
++   }
++
+    if (!IS_DYNAMIC(VP_DEPTH_CLAMP_RANGE)) {
+       const VkPipelineViewportDepthClampControlCreateInfoEXT *vp_dcc_info =
+          vk_find_struct_const(vp_info->pNext,
+diff --git a/src/vulkan/runtime/vk_graphics_state.h b/src/vulkan/runtime/vk_graphics_state.h
+index 1db6dd539d585bdaf36bea901f9a6e7712a084dc..a16c9adb9b850de211982620b255bacbe87e7227 100644
+--- a/src/vulkan/runtime/vk_graphics_state.h
++++ b/src/vulkan/runtime/vk_graphics_state.h
+@@ -249,6 +249,19 @@ struct vk_viewport_state {
+     * MESA_VK_DYNAMIC_GRAPHICS_STATE_VP_SCISSORS
+     */
+    VkRect2D scissors[MESA_VK_MAX_SCISSORS];
++
++   /** VkPipelineViewportSwizzleStateCreateInfoNV::viewportCount
++    *
++    * Zero when VK_NV_viewport_swizzle is not in use.
++    */
++   uint8_t swizzle_count;
++
++   /** VkPipelineViewportSwizzleStateCreateInfoNV::pViewportSwizzles
++    *
++    * Stored as VkViewportCoordinateSwizzleNV values, x/y/z/w per viewport, to
++    * keep this out of the way in vk_dynamic_graphics_state.
++    */
++   uint8_t swizzles[MESA_VK_MAX_VIEWPORTS][4];
+ };
+ 
+ /***/
+diff --git a/src/vulkan/runtime/vk_image.c b/src/vulkan/runtime/vk_image.c
+index bda7fc77d1b783f2ad321d5590ffdffc5deab0a1..4fd446b71984f67d3a9ff49daa44624d3935cb21 100644
+--- a/src/vulkan/runtime/vk_image.c
++++ b/src/vulkan/runtime/vk_image.c
+@@ -132,7 +132,13 @@ vk_image_init(struct vk_device *device,
+    const VkExternalFormatANDROID *ext_format =
+       vk_find_struct_const(pCreateInfo->pNext, EXTERNAL_FORMAT_ANDROID);
+    if (ext_format && ext_format->externalFormat != 0) {
+-      assert(image->format == VK_FORMAT_UNDEFINED);
++      /* The spec requires VkImageCreateInfo::format be UNDEFINED when an external format is
++       * supplied, but RADV reports externalFormat == the buffer's VkFormat (radv_android.c), so
++       * apps that forward that value while also setting the real format (Winlator's AHB present
++       * path does) are self-consistent, so vk_image_set_format below is then idempotent. Tolerate
++       * that redundant case; still catch a genuinely conflicting format/externalFormat pair. */
++      assert(image->format == VK_FORMAT_UNDEFINED ||
++             image->format == (VkFormat)ext_format->externalFormat);
+       assert(image->external_handle_types &
+              VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID);
+       vk_image_set_format(image, (VkFormat)ext_format->externalFormat);
+diff --git a/src/vulkan/runtime/vk_physical_device.h b/src/vulkan/runtime/vk_physical_device.h
+index 9d9de347adb57fb2f7ca816ff958a92d83e69764..f827fcd8389232cf48fb9d6076abbb459a05fae7 100644
+--- a/src/vulkan/runtime/vk_physical_device.h
++++ b/src/vulkan/runtime/vk_physical_device.h
+@@ -107,6 +107,13 @@ struct vk_physical_device {
+     */
+    const struct vk_sync_type *const *supported_sync_types;
+ 
++   /** Gralloc usage bits added to every image AHardwareBuffer the runtime
++    * allocates, probes or recommends (VkAndroidHardwareBufferUsageANDROID),
++    * for allocators whose default layout for GPU-only usage the driver
++    * cannot import.
++    */
++   uint64_t android_ahb_image_usage;
++
+    /** A null-terminated array of supported pipeline cache object types
+     *
+     * The common implementation of VkPipelineCache uses this to remember the
+diff --git a/src/vulkan/runtime/vk_semaphore.c b/src/vulkan/runtime/vk_semaphore.c
+index 534eaa76457ccc5c2d3900d76f7e7655fda679bb..8e1624a4ddcf87130c46646e59cbdb2912946280 100644
+--- a/src/vulkan/runtime/vk_semaphore.c
++++ b/src/vulkan/runtime/vk_semaphore.c
+@@ -24,6 +24,8 @@
+ #include "vk_semaphore.h"
+ 
+ #include "util/os_time.h"
++#include "vk_xclipse_perf.h"
++#include "util/u_xclipse_prof.h"
+ #include "util/perf/cpu_trace.h"
+ 
+ #ifdef _WIN32
+@@ -358,9 +360,19 @@ vk_common_WaitSemaphores(VkDevice _device,
+    if (pWaitInfo->flags & VK_SEMAPHORE_WAIT_ANY_BIT)
+       wait_flags |= VK_SYNC_WAIT_ANY;
+ 
++   /* Perf accounting: timeline-semaphore waits are GPU waits too. */
++   const bool xperf = vk_xclipse_perf_enabled();
++   const bool xprof = u_xclipse_prof_active();
++   const uint64_t xperf_t0 = xperf || xprof ? os_time_get_nano() : 0;
++
+    VkResult result = vk_sync_wait_many(device, wait_count, waits,
+                                        wait_flags, abs_timeout_ns);
+ 
++   if (xperf)
++      vk_xclipse_perf_wait(os_time_get_nano() - xperf_t0);
++   if (xprof)
++      u_xclipse_prof_wait(U_XCLIPSE_WAIT_CLIENT_FENCE, os_time_get_nano() - xperf_t0);
++
+    STACK_ARRAY_FINISH(waits);
+ 
+    VkResult device_status = vk_device_check_status(device);
+diff --git a/src/vulkan/runtime/vk_xclipse_perf.c b/src/vulkan/runtime/vk_xclipse_perf.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..ca7d11c580108ecca540fa443535b1e16f559683
+--- /dev/null
++++ b/src/vulkan/runtime/vk_xclipse_perf.c
+@@ -0,0 +1,327 @@
++/*
++ * "Is it us or the app?" instrument. See vk_xclipse_perf.h.
++ *
++ * Copyright 2026 JimVulkan
++ * SPDX-License-Identifier: MIT
++ *
++ * Accounting is per thread: emulators present from several threads, compile on pools and wait on
++ * the GPU from non-presenting threads. No verdict is printed unless the numbers support one.
++ */
++
++#include "vk_xclipse_perf.h"
++
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "util/macros.h"
++#include "util/os_time.h"
++#include "util/u_atomic.h"
++
++#ifdef __ANDROID__
++#include <android/log.h>
++#include <sys/system_properties.h>
++#include <unistd.h>
++#endif
++
++#if defined(__linux__)
++#include <sys/syscall.h>
++#include <unistd.h>
++static inline int
++xperf_tid(void)
++{
++   return (int)syscall(SYS_gettid);
++}
++#else
++static inline int
++xperf_tid(void)
++{
++   return 0;
++}
++#endif
++
++static void xperf_log(const char *fmt, ...) PRINTFLIKE(1, 2);
++
++static void
++xperf_log(const char *fmt, ...)
++{
++   char buf[900];
++   va_list ap;
++   va_start(ap, fmt);
++   vsnprintf(buf, sizeof(buf), fmt, ap);
++   va_end(ap);
++#ifdef __ANDROID__
++   __android_log_print(ANDROID_LOG_INFO, "RADV_PERF", "%s", buf);
++#else
++   fprintf(stderr, "RADV_PERF: %s\n", buf);
++#endif
++}
++
++static bool
++xperf_prop_on(const char *prop, const char *env)
++{
++   const char *e = getenv(env);
++   if (e)
++      return e[0] == '1';
++#ifdef __ANDROID__
++   char v[PROP_VALUE_MAX] = {0};
++   return __system_property_get(prop, v) > 0 && v[0] == '1';
++#else
++   (void)prop;
++   return false;
++#endif
++}
++
++bool
++vk_xclipse_perf_enabled(void)
++{
++   static int cached = -1;
++   if (cached < 0)
++      cached = xperf_prop_on("debug.radv_xclipse_perf", "RADV_XCLIPSE_PERF");
++   return cached;
++}
++
++static uint64_t
++xperf_window_ns(void)
++{
++   static uint64_t cached;
++   if (!cached) {
++      uint64_t ms = 2000;
++      const char *e = getenv("RADV_XCLIPSE_PERF_MS");
++#ifdef __ANDROID__
++      char v[PROP_VALUE_MAX] = {0};
++      if (!e && __system_property_get("debug.radv_xclipse_perf_ms", v) > 0)
++         e = v;
++#endif
++      if (e) {
++         long got = strtol(e, NULL, 10);
++         if (got >= 200 && got <= 60000)
++            ms = (uint64_t)got;
++      }
++      cached = ms * 1000000ull;
++   }
++   return cached;
++}
++
++/* Per-thread accounting. Each slot's wait/compile figures are slices of that thread's wall clock
++ * (never summed across threads). A thread that presents or submits is on the critical path. */
++#define XPERF_MAX_THREADS 24
++
++struct xperf_thread {
++   int tid; /* 0 = free slot; claimed once with cmpxchg */
++   uint64_t wait_ns;
++   uint64_t pipe_ns;
++   uint64_t submit_ns;
++   uint32_t n_present;
++   uint32_t n_wait;
++   uint32_t n_submit;
++   uint32_t n_pipe;
++   uint32_t n_gs; /* pipelines containing a GEOMETRY stage -- the emulator-fallback probe */
++};
++
++static struct xperf_thread xperf_threads[XPERF_MAX_THREADS];
++static uint32_t xperf_overflow; /* threads that did not fit; reported, never hidden */
++
++static uint64_t t_window_start;
++static int announced;
++
++/* Cache the slot per thread (the lookup is a linear scan). */
++static __thread struct xperf_thread *xperf_my_slot;
++
++static struct xperf_thread *
++xperf_slot(void)
++{
++   if (xperf_my_slot)
++      return xperf_my_slot;
++
++   const int me = xperf_tid();
++   for (unsigned i = 0; i < XPERF_MAX_THREADS; i++) {
++      struct xperf_thread *t = &xperf_threads[i];
++      int cur = p_atomic_read(&t->tid);
++      if (cur == me) {
++         xperf_my_slot = t;
++         return t;
++      }
++      if (cur == 0 && p_atomic_cmpxchg(&t->tid, 0, me) == 0) {
++         xperf_my_slot = t;
++         return t;
++      }
++   }
++   p_atomic_inc(&xperf_overflow);
++   return NULL;
++}
++
++static void xperf_maybe_report(void);
++
++void
++vk_xclipse_perf_submit(uint64_t ioctl_ns)
++{
++   if (!vk_xclipse_perf_enabled())
++      return;
++   struct xperf_thread *t = xperf_slot();
++   if (t) {
++      p_atomic_add(&t->submit_ns, ioctl_ns);
++      p_atomic_inc(&t->n_submit);
++   }
++   /* Also a report trigger, so offscreen workloads produce output. */
++   xperf_maybe_report();
++}
++
++void
++vk_xclipse_perf_wait(uint64_t blocked_ns)
++{
++   if (!vk_xclipse_perf_enabled())
++      return;
++   struct xperf_thread *t = xperf_slot();
++   if (t) {
++      p_atomic_add(&t->wait_ns, blocked_ns);
++      p_atomic_inc(&t->n_wait);
++   }
++}
++
++void
++vk_xclipse_perf_pipeline(uint64_t compile_ns, uint32_t count, uint32_t gs_count)
++{
++   if (!vk_xclipse_perf_enabled())
++      return;
++   struct xperf_thread *t = xperf_slot();
++   if (t) {
++      p_atomic_add(&t->pipe_ns, compile_ns);
++      p_atomic_add(&t->n_pipe, count);
++      p_atomic_add(&t->n_gs, gs_count);
++   }
++}
++
++void
++vk_xclipse_perf_present(void)
++{
++   if (!vk_xclipse_perf_enabled())
++      return;
++   struct xperf_thread *t = xperf_slot();
++   if (t)
++      p_atomic_inc(&t->n_present);
++   xperf_maybe_report();
++}
++
++static void
++xperf_maybe_report(void)
++{
++   uint64_t now = os_time_get_nano();
++   uint64_t start = p_atomic_read(&t_window_start);
++   if (start == 0) {
++      p_atomic_cmpxchg(&t_window_start, 0, now);
++      return;
++   }
++
++   uint64_t elapsed = now - start;
++   if (elapsed < xperf_window_ns())
++      return;
++   if (p_atomic_cmpxchg(&t_window_start, start, now) != start)
++      return; /* another thread is already reporting this window */
++
++   /* Snapshot and clear. */
++   struct xperf_thread snap[XPERF_MAX_THREADS];
++   unsigned n = 0;
++   uint32_t frames = 0, submits = 0, pipes = 0, waits = 0, gs_pipes = 0;
++   uint64_t all_submit_ns = 0;
++
++   for (unsigned i = 0; i < XPERF_MAX_THREADS; i++) {
++      struct xperf_thread *t = &xperf_threads[i];
++      int tid = p_atomic_read(&t->tid);
++      if (tid == 0)
++         continue;
++      struct xperf_thread s = {
++         .tid = tid,
++         .wait_ns = p_atomic_xchg(&t->wait_ns, 0),
++         .pipe_ns = p_atomic_xchg(&t->pipe_ns, 0),
++         .submit_ns = p_atomic_xchg(&t->submit_ns, 0),
++         .n_present = p_atomic_xchg(&t->n_present, 0),
++         .n_wait = p_atomic_xchg(&t->n_wait, 0),
++         .n_submit = p_atomic_xchg(&t->n_submit, 0),
++         .n_pipe = p_atomic_xchg(&t->n_pipe, 0),
++         .n_gs = p_atomic_xchg(&t->n_gs, 0),
++      };
++      frames += s.n_present;
++      submits += s.n_submit;
++      pipes += s.n_pipe;
++      gs_pipes += s.n_gs;
++      waits += s.n_wait;
++      all_submit_ns += s.submit_ns;
++      if (s.n_present || s.n_wait || s.n_submit || s.n_pipe || s.n_gs)
++         snap[n++] = s;
++   }
++
++   const double win = (double)elapsed;
++
++   if (p_atomic_inc_return(&announced) == 1)
++      xperf_log("[PERF] ON (window %llums). Per-thread; crit = presents or submits. A verdict is "
++                "printed only when one critical thread's own wall clock can support it.",
++                (unsigned long long)(xperf_window_ns() / 1000000));
++
++   if (n == 0) {
++      xperf_log("[PERF] win=%llums IDLE (no driver activity)", (unsigned long long)(elapsed / 1000000));
++      return;
++   }
++
++   /* Sort by wait+compile, descending -- the threads that explain where time went come first. */
++   for (unsigned i = 1; i < n; i++) {
++      struct xperf_thread key = snap[i];
++      uint64_t k = key.wait_ns + key.pipe_ns;
++      int j = (int)i - 1;
++      while (j >= 0 && (snap[j].wait_ns + snap[j].pipe_ns) < k) {
++         snap[j + 1] = snap[j];
++         j--;
++      }
++      snap[j + 1] = key;
++   }
++
++   /* Verdict from the critical thread most blocked on the GPU. */
++   double best_wait_pct = -1.0, best_pipe_pct = 0.0;
++   int best_tid = 0;
++   bool any_crit = false;
++   for (unsigned i = 0; i < n; i++) {
++      if (!snap[i].n_present && !snap[i].n_submit)
++         continue; /* compile worker or similar: off the critical path */
++      any_crit = true;
++      double wp = 100.0 * (double)snap[i].wait_ns / win;
++      if (wp > best_wait_pct) {
++         best_wait_pct = wp;
++         best_pipe_pct = 100.0 * (double)snap[i].pipe_ns / win;
++         best_tid = snap[i].tid;
++      }
++   }
++
++   char verdict[160];
++   if (!any_crit) {
++      snprintf(verdict, sizeof(verdict), "NONE (no thread presented or submitted)");
++   } else if (frames == 0) {
++      snprintf(verdict, sizeof(verdict), "NONE (offscreen: no presents, so no frame loop to limit)");
++   } else if (best_pipe_pct >= 25.0) {
++      snprintf(verdict, sizeof(verdict), "SHADER COMPILE (tid %d, %.0f%% of window)", best_tid, best_pipe_pct);
++   } else if (best_wait_pct >= 50.0) {
++      snprintf(verdict, sizeof(verdict), "GPU/US (tid %d blocked %.0f%% of window)", best_tid, best_wait_pct);
++   } else if (best_wait_pct >= 20.0) {
++      snprintf(verdict, sizeof(verdict), "MIXED (busiest crit tid %d blocked %.0f%%)", best_tid, best_wait_pct);
++   } else {
++      snprintf(verdict, sizeof(verdict), "APP CPU (no crit thread blocked >20%%; max %.0f%% on tid %d)",
++               best_wait_pct < 0 ? 0.0 : best_wait_pct, best_tid);
++   }
++
++   char threads[640];
++   size_t off = 0;
++   threads[0] = '\0';
++   for (unsigned i = 0; i < n && i < 6 && off < sizeof(threads) - 1; i++) {
++      off += snprintf(threads + off, sizeof(threads) - off, " | t%d%s p=%u w=%.0f%%(%u) c=%.0f%% s=%u",
++                      snap[i].tid, (snap[i].n_present || snap[i].n_submit) ? "*" : "",
++                      snap[i].n_present, 100.0 * (double)snap[i].wait_ns / win, snap[i].n_wait,
++                      100.0 * (double)snap[i].pipe_ns / win, snap[i].n_submit);
++   }
++
++   xperf_log("[PERF] win=%llums frames=%u fps=%.1f | LIMITER=%s | threads=%u%s%s%s | submits=%u "
++             "ioctl=%.1fms avg=%.0fus pipelines=%u gs=%u waits=%u",
++             (unsigned long long)(elapsed / 1000000), frames, 1e9 * frames / win, verdict, n, threads,
++             xperf_overflow ? " | OVERFLOW=" : "", xperf_overflow ? "yes" : "", submits,
++             all_submit_ns / 1e6, submits ? (all_submit_ns / 1e3) / (double)submits : 0.0, pipes,
++             gs_pipes, waits);
++}
+diff --git a/src/vulkan/runtime/vk_xclipse_perf.h b/src/vulkan/runtime/vk_xclipse_perf.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..eb9b866a51da88b3bc6e652593e2da493090ac56
+--- /dev/null
++++ b/src/vulkan/runtime/vk_xclipse_perf.h
+@@ -0,0 +1,50 @@
++/*
++ * "Is it us or the app?" instrument: is a slow game limited by the GPU or by the emulator's CPU?
++ *
++ * Copyright 2026 JimVulkan
++ * SPDX-License-Identifier: MIT
++ *
++ * Per thread, over a fixed window:
++ *
++ *   - blocked in vkWaitForFences  -> it is waiting for the GPU        -> WE are the limiter
++ *   - inside vkCreate*Pipelines   -> it is compiling shaders          -> compile stall
++ *   - everything else             -> it is running emulator CPU code  -> the APP is the limiter
++ *
++ * Costs two vDSO clock_gettime() calls and a few atomics per event; no syscalls, I/O or threads.
++ * Off by default; the gate is announced on the first report.
++ *
++ *   setprop debug.radv_xclipse_perf 1     (or RADV_XCLIPSE_PERF=1)
++ *   setprop debug.radv_xclipse_perf_ms N  (report window, default 2000)
++ */
++
++#ifndef VK_XCLIPSE_PERF_H
++#define VK_XCLIPSE_PERF_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Cached after the first call; safe on any thread. */
++bool vk_xclipse_perf_enabled(void);
++
++/* Submit ioctl duration. Called from the winsys, on whatever thread submitted. */
++void vk_xclipse_perf_submit(uint64_t ioctl_ns);
++
++/* Time blocked inside vkWaitForFences. Attributed to the calling thread. */
++void vk_xclipse_perf_wait(uint64_t blocked_ns);
++
++/* Time inside vkCreateGraphicsPipelines / vkCreateComputePipelines. `gs_count` counts pipelines
++ * with a geometry stage. */
++void vk_xclipse_perf_pipeline(uint64_t compile_ns, uint32_t count, uint32_t gs_count);
++
++/* Frame boundary. Also the report trigger, and what identifies the render thread. */
++void vk_xclipse_perf_present(void);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* VK_XCLIPSE_PERF_H */
+diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
+index a51c9853200ac21c2b05007e23f53304e35f9454..2d3dff4497a3505e3fcbf0b3b26c7b23bc88a465 100644
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -38,6 +38,7 @@
+ #include "vk_semaphore.h"
+ #include "vk_sync.h"
+ #include "vk_sync_dummy.h"
++#include "vk_xclipse_perf.h"
+ #include "vk_util.h"
+ 
+ #include <assert.h>
+@@ -2922,6 +2923,9 @@ wsi_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
+    MESA_TRACE_FUNC();
+    VK_FROM_HANDLE(vk_queue, queue, _queue);
+ 
++   /* Perf accounting frame boundary. Off by default; see vk_xclipse_perf.h. */
++   vk_xclipse_perf_present();
++
+    return wsi_common_queue_present(queue->base.device->physical->wsi_device,
+                                    queue, pPresentInfo);
+ }
+diff --git a/src/vulkan/wsi/wsi_common_display.c b/src/vulkan/wsi/wsi_common_display.c
+index 68f1a644f8abdda0951c4ffc7c71e0f5870ef474..b62e25289cbc4e83d3f447b1da3628bfad66f7e2 100644
+--- a/src/vulkan/wsi/wsi_common_display.c
++++ b/src/vulkan/wsi/wsi_common_display.c
+@@ -553,6 +553,12 @@ static uint64_t fence_sequence;
+ static void
+ _wsi_display_cleanup_state(struct wsi_display_swapchain *chain);
+ 
++#ifdef __ANDROID__
++static void thread_signal_handler (int signum) {
++   pthread_exit (0);
++}
++#endif
++
+ ICD_DEFINE_NONDISP_HANDLE_CASTS(wsi_display_mode, VkDisplayModeKHR)
+ ICD_DEFINE_NONDISP_HANDLE_CASTS(wsi_display_connector, VkDisplayKHR)
+ 
+@@ -2114,7 +2120,9 @@ wsi_display_wait_thread(void *data)
+       .events = POLLIN
+    };
+ 
++#ifndef __ANDROID__
+    pthread_setcanceltype(PTHREAD_CANCEL_ASYNCHRONOUS, NULL);
++#endif
+    for (;;) {
+       int ret = poll(&pollfd, 1, -1);
+       if (ret > 0) {
+@@ -2142,9 +2150,22 @@ wsi_display_start_wait_thread(struct wsi_display *wsi)
+ static void
+ wsi_display_stop_wait_thread(struct wsi_display *wsi)
+ {
++#ifdef __ANDROID__
++   struct sigaction actions;
++   memset (&actions, 0, sizeof (actions));
++   sigemptyset (&actions.sa_mask);
++   actions.sa_flags = 0;
++   actions.sa_handler = thread_signal_handler;
++   sigaction (SIGUSR2, &actions, NULL);
++#endif
++
+    mtx_lock(&wsi->wait_mutex);
+    if (wsi->wait_thread) {
++#ifndef __ANDROID__
+       pthread_cancel(wsi->wait_thread);
++#else
++      pthread_kill(wsi->wait_thread, SIGUSR2);
++#endif
+       pthread_join(wsi->wait_thread, NULL);
+       wsi->wait_thread = 0;
+    }
+@@ -3621,7 +3642,9 @@ udev_event_listener_thread(void *data)
+ 
+    int udev_fd = udev_monitor_get_fd(mon);
+ 
++#ifndef __ANDROID__
+    pthread_setcanceltype(PTHREAD_CANCEL_ASYNCHRONOUS, NULL);
++#endif
+ 
+    for (;;) {
+       nfds_t nfds = 1;
+@@ -3779,6 +3802,15 @@ wsi_display_finish_wsi(struct wsi_device *wsi_device,
+    struct wsi_display *wsi =
+       (struct wsi_display *) wsi_device->wsi[VK_ICD_WSI_PLATFORM_DISPLAY];
+ 
++#ifdef __ANDROID__
++   struct sigaction actions;
++   memset (&actions, 0, sizeof (actions));
++   sigemptyset (&actions.sa_mask);
++   actions.sa_flags = 0;
++   actions.sa_handler = thread_signal_handler;
++   sigaction (SIGUSR2, &actions, NULL);
++#endif
++
+    if (wsi) {
+       wsi_for_each_connector(connector, wsi)
+          wsi_display_free_connector(wsi, connector);
+@@ -3786,7 +3818,11 @@ wsi_display_finish_wsi(struct wsi_device *wsi_device,
+       wsi_display_stop_wait_thread(wsi);
+ 
+       if (wsi->hotplug_thread) {
++#ifndef __ANDROID__
+          pthread_cancel(wsi->hotplug_thread);
++#else
++         pthread_kill(wsi->hotplug_thread, SIGUSR2);
++#endif
+          pthread_join(wsi->hotplug_thread, NULL);
+       }
+ 

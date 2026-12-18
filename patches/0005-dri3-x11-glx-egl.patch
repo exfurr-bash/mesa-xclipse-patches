@@ -1,0 +1,249 @@
+diff --git a/src/gallium/frontends/dri/dri2.c b/src/gallium/frontends/dri/dri2.c
+index 292757a2ab6f8bbcb0cba50b277604d0dbfb77c1..9ca5573c9a0d8d40dcb952ab4a06f42b877a8523 100644
+--- a/src/gallium/frontends/dri/dri2.c
++++ b/src/gallium/frontends/dri/dri2.c
+@@ -29,6 +29,8 @@
+  */
+ 
+ #include "util/libdrm.h"
++#include "util/os_time.h"
++#include "util/u_xclipse_prof.h"
+ #include "git_sha1.h"
+ #include "GL/mesa_glinterop.h"
+ #include "mesa_interface.h"
+@@ -154,12 +156,17 @@ dri_image_drawable_get_buffers(struct dri_drawable *drawable,
+     *    st_api_make_current
+     *    st_manager_validate_framebuffers (part of st_validate_state)
+     */
+-   return drawable->screen->image.loader->getBuffers(
++   /* Xclipse field profiler: on Android this is where the window buffer is dequeued. */
++   const int64_t prof_t0 = u_xclipse_prof_active() ? os_time_get_nano() : 0;
++   const int r = drawable->screen->image.loader->getBuffers(
+                                           drawable,
+                                           color_format,
+                                           (uint32_t *)&drawable->base.stamp,
+                                           drawable->loaderPrivate, buffer_mask,
+                                           images);
++   if (prof_t0)
++      u_xclipse_prof_wait(U_XCLIPSE_WAIT_DEQUEUE, os_time_get_nano() - prof_t0);
++   return r;
+ }
+ 
+ static void
+diff --git a/src/gallium/frontends/dri/dri_drawable.c b/src/gallium/frontends/dri/dri_drawable.c
+index cb027a25d046ef986096abc424cf185209e00bc4..25fcd7c25f87138eca70df6d250e88dac2a3cb10 100644
+--- a/src/gallium/frontends/dri/dri_drawable.c
++++ b/src/gallium/frontends/dri/dri_drawable.c
+@@ -30,8 +30,11 @@
+  */
+ 
+ #include "dri_screen.h"
++#include "util/os_time.h"
++#include "util/u_xclipse_prof.h"
+ #include "dri_context.h"
+ #include "dri_drawable.h"
++#include "dri_helpers.h"
+ 
+ #include "pipe/p_screen.h"
+ #include "util/format/u_format.h"
+@@ -455,11 +458,50 @@ notify_before_flush_cb(void* _args)
+  * \param flags             a combination of _DRI2_FLUSH_xxx flags
+  * \param throttle_reason   the reason for throttling, 0 = no throttling
+  */
++static void
++dri_flush_impl(struct dri_context *ctx,
++               struct dri_drawable *drawable,
++               unsigned flags,
++               enum __DRI2throttleReason reason,
++               struct pipe_fence_handle **present_fence);
++
++/* Xclipse field profiler: time the end-of-frame flush. */
+ void
+ dri_flush(struct dri_context *ctx,
+           struct dri_drawable *drawable,
+           unsigned flags,
+           enum __DRI2throttleReason reason)
++{
++   if (likely(!u_xclipse_prof_active()) || !(flags & __DRI2_FLUSH_DRAWABLE)) {
++      dri_flush_impl(ctx, drawable, flags, reason, NULL);
++      return;
++   }
++   const int64_t t0 = os_time_get_nano();
++   dri_flush_impl(ctx, drawable, flags, reason, NULL);
++   u_xclipse_prof_wait(U_XCLIPSE_WAIT_SWAP, os_time_get_nano() - t0);
++}
++
++/* Android async present: the end-of-frame flush and the present fence in one flush that doesn't
++ * wait for the driver thread. The caller exports the fence's fd later (dri_get_fence_fd), off the
++ * app thread, and queues the buffer with it. Returns NULL if no fence could be made. */
++void *
++dri_flush_swap_with_fence(struct dri_context *ctx, struct dri_drawable *drawable,
++                          unsigned flags, enum __DRI2throttleReason reason)
++{
++   struct pipe_fence_handle *pf = NULL;
++   const int64_t t0 = u_xclipse_prof_active() ? os_time_get_nano() : 0;
++   dri_flush_impl(ctx, drawable, flags, reason, &pf);
++   if (t0)
++      u_xclipse_prof_wait(U_XCLIPSE_WAIT_SWAP, os_time_get_nano() - t0);
++   return pf ? dri_wrap_pipe_fence(ctx->screen, pf) : NULL;
++}
++
++static void
++dri_flush_impl(struct dri_context *ctx,
++               struct dri_drawable *drawable,
++               unsigned flags,
++               enum __DRI2throttleReason reason,
++               struct pipe_fence_handle **present_fence)
+ {
+    struct st_context *st;
+    unsigned flush_flags;
+@@ -523,6 +565,10 @@ dri_flush(struct dri_context *ctx,
+       }
+       drawable->throttle_fence = new_fence;
+    }
++   else if (present_fence) {
++      st_context_flush(st, flush_flags | ST_FLUSH_FENCE_FD | ST_FLUSH_ASYNC, present_fence,
++                       args.ctx ? notify_before_flush_cb : NULL, &args);
++   }
+    else if (flags & (__DRI2_FLUSH_DRAWABLE | __DRI2_FLUSH_CONTEXT)) {
+       st_context_flush(st, flush_flags, NULL, args.ctx ? notify_before_flush_cb : NULL, &args);
+    }
+diff --git a/src/gallium/frontends/dri/dri_helpers.c b/src/gallium/frontends/dri/dri_helpers.c
+index 68e9ae6395a804a67e1008ef4b6792bdec32f557..daeff1ff7f52b280affa921524a9f81c6163d0b0 100644
+--- a/src/gallium/frontends/dri/dri_helpers.c
++++ b/src/gallium/frontends/dri/dri_helpers.c
+@@ -20,6 +20,8 @@
+  * OTHER DEALINGS IN THE SOFTWARE.
+  */
+ 
++#include "util/os_time.h"
++#include "util/u_xclipse_prof.h"
+ #include <dlfcn.h>
+ #include "drm-uapi/drm_fourcc.h"
+ #include "util/u_memory.h"
+@@ -128,7 +130,10 @@ dri_create_fence_fd(struct dri_context *dri_ctx, int fd)
+ 
+    if (fd == -1) {
+       /* exporting driver created fence, flush: */
++      const int64_t t0 = u_xclipse_prof_active() ? os_time_get_nano() : 0;
+       st_context_flush(st, ST_FLUSH_FENCE_FD, &fence->pipe_fence, NULL, NULL);
++      if (t0)
++         u_xclipse_prof_wait(U_XCLIPSE_WAIT_SWAP, os_time_get_nano() - t0);
+    } else {
+       /* importing a foreign fence fd: */
+       ctx->create_fence_fd(ctx, &fence->pipe_fence, fd, PIPE_FD_TYPE_NATIVE_SYNC);
+@@ -142,13 +147,31 @@ dri_create_fence_fd(struct dri_context *dri_ctx, int fd)
+    return fence;
+ }
+ 
++/* Takes the reference. */
++void *
++dri_wrap_pipe_fence(struct dri_screen *driscreen, struct pipe_fence_handle *pipe_fence)
++{
++   struct dri2_fence *fence = CALLOC_STRUCT(dri2_fence);
++   if (!fence) {
++      driscreen->base.screen->fence_reference(driscreen->base.screen, &pipe_fence, NULL);
++      return NULL;
++   }
++   fence->driscreen = driscreen;
++   fence->pipe_fence = pipe_fence;
++   return fence;
++}
++
+ int
+ dri_get_fence_fd(struct dri_screen *driscreen, void *_fence)
+ {
+    struct pipe_screen *screen = driscreen->base.screen;
+    struct dri2_fence *fence = (struct dri2_fence*)_fence;
+ 
+-   return screen->fence_get_fd(screen, fence->pipe_fence);
++   const int64_t t0 = u_xclipse_prof_active() ? os_time_get_nano() : 0;
++   const int fd = screen->fence_get_fd(screen, fence->pipe_fence);
++   if (t0)
++      u_xclipse_prof_wait(U_XCLIPSE_WAIT_SWAP, os_time_get_nano() - t0);
++   return fd;
+ }
+ 
+ void *
+diff --git a/src/gallium/frontends/dri/dri_helpers.h b/src/gallium/frontends/dri/dri_helpers.h
+index 7258dc36e93711f382fd63db1fda0108d6fb7d12..bcabcd7898a65cd93c66d2571fda22d61e07a0ca 100644
+--- a/src/gallium/frontends/dri/dri_helpers.h
++++ b/src/gallium/frontends/dri/dri_helpers.h
+@@ -54,6 +54,8 @@ bool
+ dri2_validate_egl_image(struct dri_screen *screen, void *handle);
+ void
+ dri_image_fence_sync(struct dri_context *ctx, struct dri_image *img);
++void *
++dri_wrap_pipe_fence(struct dri_screen *driscreen, struct pipe_fence_handle *pipe_fence);
+ #endif
+ 
+ /* vim: set sw=3 ts=8 sts=3 expandtab: */
+diff --git a/src/gallium/frontends/dri/dri_util.h b/src/gallium/frontends/dri/dri_util.h
+index cc92bc7ade51bb8e246201299e91d3c9d840a0e5..7a4f10bed7b48ee691c9a0d409e02356f440648b 100644
+--- a/src/gallium/frontends/dri/dri_util.h
++++ b/src/gallium/frontends/dri/dri_util.h
+@@ -323,6 +323,9 @@ dri_create_fence_fd(struct dri_context *_ctx, int fd);
+ PUBLIC int
+ dri_get_fence_fd(struct dri_screen *driscreen, void *_fence);
+ PUBLIC void *
++dri_flush_swap_with_fence(struct dri_context *ctx, struct dri_drawable *drawable,
++                          unsigned flags, enum __DRI2throttleReason reason);
++PUBLIC void *
+ dri_get_fence_from_cl_event(struct dri_screen *driscreen, intptr_t cl_event);
+ PUBLIC void
+ dri_destroy_fence(struct dri_screen *driscreen, void *_fence);
+diff --git a/src/gallium/frontends/dri/loader_dri3_helper.c b/src/gallium/frontends/dri/loader_dri3_helper.c
+index 6b80ead53de8f7cea7f312b4ce965dfbe55f3325..81bc8f4a829b9523aff2560e234b1e9200d23737 100644
+--- a/src/gallium/frontends/dri/loader_dri3_helper.c
++++ b/src/gallium/frontends/dri/loader_dri3_helper.c
+@@ -1168,7 +1168,7 @@ loader_dri3_swap_buffers_msc(struct loader_dri3_drawable *draw,
+       back->busy = 1;
+       back->last_swap = draw->send_sbc;
+ 
+-      if (!draw->region) {
++      if (!draw->region && n_rects > 0) {
+          draw->region = xcb_generate_id(draw->conn);
+          xcb_xfixes_create_region(draw->conn, draw->region, 0, NULL);
+       }
+diff --git a/src/gallium/targets/dri/dri.sym.in b/src/gallium/targets/dri/dri.sym.in
+index d987668e4f5ca969e140010b170d909afeb16e9e..4d33c603617a8576d6d40494b8dd6bdbb10d86ce 100644
+--- a/src/gallium/targets/dri/dri.sym.in
++++ b/src/gallium/targets/dri/dri.sym.in
+@@ -6,8 +6,8 @@
+                 _mesa_glapi_get_proc_offset;
+                 _mesa_glapi_set_context;
+                 _mesa_glapi_set_dispatch;
+-                _mesa_glapi_tls_Context;
+-                _mesa_glapi_tls_Dispatch;
++                __emutls_v._mesa_glapi_tls_Context;
++                __emutls_v._mesa_glapi_tls_Dispatch;
+ 
+ 		ddebug_screen_create;
+ 		noop_screen_create;
+diff --git a/src/glx/dri3_glx.c b/src/glx/dri3_glx.c
+index 5eb08eaf4447828e193140828273e715b05afd9b..8aabfd250eed57551293b356d8f41eaf66efa902 100644
+--- a/src/glx/dri3_glx.c
++++ b/src/glx/dri3_glx.c
+@@ -1,3 +1,4 @@
++#include <stdlib.h>
+ /*
+  * Copyright © 2013 Keith Packard
+  *
+@@ -474,6 +475,17 @@ dri3_create_screen(int screen, struct glx_display * priv, bool driver_name_is_in
+    psc->fd_display_gpu = -1;
+ 
+    psc->fd_render_gpu = x11_dri3_open(c, RootWindow(priv->dpy, screen), None);
++#ifdef __ANDROID__
++   if (psc->fd_render_gpu < 0 && !xcb_connection_has_error(c)) {
++      const char *node = getenv("MESA_XCLIPSE_DRM_DEVICE");
++      if (node && *node) {
++         psc->fd_render_gpu = open(node, O_RDWR | O_CLOEXEC);
++         if (psc->fd_render_gpu >= 0)
++            InfoMessageF("Xclipse: using local DRM render node %s\n", node);
++      }
++   }
++#endif
++
+    if (psc->fd_render_gpu < 0) {
+       int conn_error = xcb_connection_has_error(c);
+ 

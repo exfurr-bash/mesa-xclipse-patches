@@ -1,0 +1,6 @@
+0001-amd-common-aco.patch
+0002-radeonsi-winsys.patch
+0003-radv.patch
+0004-shared-infrastructure.patch
+0005-dri3-x11-glx-egl.patch
+0006-build-and-compatibility.patch
