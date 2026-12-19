@@ -1,0 +1,77 @@
+diff --git a/src/x11/x11_dri3.c b/src/x11/x11_dri3.c
+--- a/src/x11/x11_dri3.c
++++ b/src/x11/x11_dri3.c
+@@ -43,8 +43,6 @@
+ {
+    xcb_dri3_open_cookie_t       cookie;
+    xcb_dri3_open_reply_t        *reply;
+-   xcb_xfixes_query_version_cookie_t fixes_cookie;
+-   xcb_xfixes_query_version_reply_t *fixes_reply;
+    int                          fd;
+    const xcb_query_extension_reply_t *extension;
+ 
+@@ -68,18 +66,29 @@
+    free(reply);
+    fcntl(fd, F_SETFD, fcntl(fd, F_GETFD) | FD_CLOEXEC);
+ 
+-   /* let the server know our xfixes level */
+-   fixes_cookie = xcb_xfixes_query_version(conn,
+-                                           XCB_XFIXES_MAJOR_VERSION,
+-                                           XCB_XFIXES_MINOR_VERSION);
+-   fixes_reply = xcb_xfixes_query_version_reply(conn, fixes_cookie, NULL);
+-   if (fixes_reply->major_version < 2) {
++   if (!x11_dri3_check_xfixes(conn)) {
+       close(fd);
+-      fd = -1;
++      return -1;
+    }
+-   free(fixes_reply);
++   return fd;
++}
+ 
+-   return fd;
++/* Region requests require XFixes 2, including on a locally opened device. */
++bool
++x11_dri3_check_xfixes(xcb_connection_t *conn)
++{
++   const xcb_query_extension_reply_t *ext =
++      xcb_get_extension_data(conn, &xcb_xfixes_id);
++   if (!ext || !ext->present)
++      return false;
++
++   xcb_xfixes_query_version_cookie_t cookie =
++      xcb_xfixes_query_version(conn, XCB_XFIXES_MAJOR_VERSION, XCB_XFIXES_MINOR_VERSION);
++   xcb_xfixes_query_version_reply_t *reply =
++      xcb_xfixes_query_version_reply(conn, cookie, NULL);
++   bool supported = reply && reply->major_version >= 2;
++   free(reply);
++   return supported;
+ }
+ 
+ /* Only request versions of these protocols which we actually support. */
+diff --git a/src/x11/x11_dri3.h b/src/x11/x11_dri3.h
+--- a/src/x11/x11_dri3.h
++++ b/src/x11/x11_dri3.h
+@@ -29,6 +29,7 @@
+ #include <stdbool.h>
+ 
+ int x11_dri3_open(xcb_connection_t *conn, xcb_window_t root, uint32_t provider);
++bool x11_dri3_check_xfixes(xcb_connection_t *conn);
+ bool x11_dri3_has_multibuffer(xcb_connection_t *c);
+ 
+ #endif
+diff --git a/src/glx/dri3_glx.c b/src/glx/dri3_glx.c
+--- a/src/glx/dri3_glx.c
++++ b/src/glx/dri3_glx.c
+@@ -478,7 +478,10 @@
+ #ifdef __ANDROID__
+    if (psc->fd_render_gpu < 0 && !xcb_connection_has_error(c)) {
+       const char *node = getenv("MESA_XCLIPSE_DRM_DEVICE");
+-      if (node && *node) {
++      const xcb_query_extension_reply_t *dri3 = xcb_get_extension_data(c, &xcb_dri3_id);
++      const xcb_query_extension_reply_t *present = xcb_get_extension_data(c, &xcb_present_id);
++      if (node && *node && dri3 && dri3->present && present && present->present &&
++          x11_dri3_check_xfixes(c)) {
+          psc->fd_render_gpu = open(node, O_RDWR | O_CLOEXEC);
+          if (psc->fd_render_gpu >= 0)
+             InfoMessageF("Xclipse: using local DRM render node %s\n", node);

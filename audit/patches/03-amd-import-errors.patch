@@ -1,0 +1,41 @@
+diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
+@@ -1298,7 +1298,10 @@
+ 
+    uint32_t kms_handle = 0;
+    r = ac_drm_bo_export(ws->dev, result.bo, amdgpu_bo_handle_type_kms, &kms_handle);
+-   assert(!r);
++   if (r) {
++      vk_result = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++      goto error_query;
++   }
+ 
+    r = ac_drm_bo_query_info(ws->dev, kms_handle, &info);
+    if (r) {
+@@ -1412,7 +1415,10 @@
+ 
+    uint32_t kms_handle = 0;
+    r = ac_drm_bo_export(ws->dev, result.bo, amdgpu_bo_handle_type_kms, &kms_handle);
+-   assert(!r);
++   if (r) {
++      ac_drm_bo_free(ws->dev, result.bo);
++      return false;
++   }
+ 
+    r = ac_drm_bo_query_info(ws->dev, kms_handle, &info);
+    ac_drm_bo_free(ws->dev, result.bo);
+diff --git a/src/gallium/winsys/amdgpu/drm/amdgpu_bo.c b/src/gallium/winsys/amdgpu/drm/amdgpu_bo.c
+--- a/src/gallium/winsys/amdgpu/drm/amdgpu_bo.c
++++ b/src/gallium/winsys/amdgpu/drm/amdgpu_bo.c
+@@ -1634,7 +1634,9 @@
+    }
+ 
+    uint32_t kms_handle;
+-   ac_drm_bo_export(aws->dev, result.bo, amdgpu_bo_handle_type_kms, &kms_handle);
++   r = ac_drm_bo_export(aws->dev, result.bo, amdgpu_bo_handle_type_kms, &kms_handle);
++   if (r)
++      goto error;
+ 
+    /* Get initial domains. */
+    r = ac_drm_bo_query_info(aws->dev, kms_handle, &info);

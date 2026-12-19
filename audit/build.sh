@@ -1,0 +1,10 @@
+#!/data/data/com.termux/files/usr/bin/bash
+set -eu
+cd "$(dirname "$0")"
+mkdir -p build
+clang -Wall -Werror no-drm.c -o build/no-drm
+xml="$(pkg-config --variable=pkgdatadir wayland-protocols)/stable/xdg-shell/xdg-shell.xml"
+wayland-scanner client-header "$xml" build/xdg-shell-client-protocol.h
+wayland-scanner private-code "$xml" build/xdg-shell.c
+clang -Wall -Werror -Ibuild window.c build/xdg-shell.c -o build/window $(pkg-config --cflags --libs egl glesv2 wayland-client wayland-egl x11)
+clang -shared -fPIC -Wall -Werror $(pkg-config --cflags libdrm) hide-devices.c -o build/hide-devices.so

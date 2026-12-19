@@ -1,0 +1,55 @@
+diff --git a/src/egl/drivers/dri2/platform_wayland.c b/src/egl/drivers/dri2/platform_wayland.c
+--- a/src/egl/drivers/dri2/platform_wayland.c
++++ b/src/egl/drivers/dri2/platform_wayland.c
+@@ -2887,6 +2887,7 @@
+                    dri2_surf->base.Height, &dri2_surf->back->data,
+                    &dri2_surf->back->data_size,
+                    &dri2_surf->back->wayland_buffer.buffer)) {
++               dri2_surf->back = NULL;
+                _eglError(EGL_BAD_ALLOC, "failed to allocate color buffer");
+                return -1;
+             }
+@@ -2978,10 +2979,12 @@
+ {
+    struct dri2_egl_surface *dri2_surf = loaderPrivate;
+ 
+-   if (dri2_surf->base.Type != EGL_PBUFFER_BIT)
+-      (void)swrast_update_buffers(dri2_surf);
+    *x = 0;
+    *y = 0;
++   if (dri2_surf->base.Type != EGL_PBUFFER_BIT && swrast_update_buffers(dri2_surf) < 0) {
++      *w = *h = 0;
++      return;
++   }
+    *w = dri2_surf->base.Width;
+    *h = dri2_surf->base.Height;
+ }
+@@ -3041,6 +3044,8 @@
+ 
+    assert(copy_width <= stride);
+ 
++   if (!dri2_surf->back)
++      return;
+    dst = dri2_wl_swrast_get_backbuffer_data(dri2_surf);
+ 
+    dst += x_offset;
+@@ -3081,7 +3086,8 @@
+    if (!dri2_surf->wl_win)
+       return _eglError(EGL_BAD_NATIVE_WINDOW, "dri2_swap_buffers");
+ 
+-   (void)swrast_update_buffers(dri2_surf);
++   if (swrast_update_buffers(dri2_surf) < 0)
++      return EGL_FALSE;
+ 
+    if (dri2_wl_surface_throttle(dri2_surf))
+       wl_surface_attach(dri2_surf->wayland_surface.wrapper,
+@@ -3123,8 +3129,7 @@
+ static EGLBoolean
+ dri2_wl_swrast_swap_buffers(_EGLDisplay *disp, _EGLSurface *draw)
+ {
+-   dri2_wl_swrast_swap_buffers_with_damage(disp, draw, NULL, 0);
+-   return EGL_TRUE;
++   return dri2_wl_swrast_swap_buffers_with_damage(disp, draw, NULL, 0);
+ }
+ 
+ static EGLint
