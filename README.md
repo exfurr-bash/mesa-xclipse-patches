@@ -32,6 +32,8 @@ Patch | Description
 
 ## Applying the patches
 
+[Compilação, instalação e reversão no Termux](audit/instalacao-termux.md)
+
 Clone the upstream Mesa repository and check out the exact revision specified in "BASE_COMMIT".
 
 ```sh
