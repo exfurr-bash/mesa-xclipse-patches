@@ -2,7 +2,8 @@
 set -eu
 [[ -n "${XDG_RUNTIME_DIR:-}" && "$XDG_RUNTIME_DIR" == "$PWD"/result.* ]] || exit 2
 out="$XDG_RUNTIME_DIR"
-candidate="$PWD/build/candidate"
+series="$PWD/build/series"
+candidate="$PWD/build/guarded"
 export LD_PRELOAD="$PWD/build/hide-devices.so"
 weston --no-config --backend=headless --fake-seat --renderer=pixman --shell=kiosk --width=320 --height=240 --socket=audit --idle-time=0 >"$out/weston.log" 2>&1 &
 wpid=$!
@@ -28,6 +29,7 @@ test_window() {
 full="$AUDIT_WORKSPACE/opt/mesa-xclipse-full"
 test_window "$full" wayland
 test_window "$AUDIT_WORKSPACE/opt/mesa-xclipse" wayland
+test_window "$series" wayland
 test_window "$candidate" wayland
 AUDIT_CHECK_ERROR=1 test_window "$candidate" wayland
 unset LD_LIBRARY_PATH LIBGL_DRIVERS_PATH __EGL_VENDOR_LIBRARY_FILENAMES
@@ -46,9 +48,18 @@ xpid=$!
 for i in {1..100}; do [[ -s "$out/display" ]] && break; sleep .05; done
 [[ -s "$out/display" ]] || { cat "$out/xvfb.log"; exit 1; }
 export DISPLAY=":$(cat "$out/display")"
-for prefix in "$full" "$candidate"; do
+for prefix in "$full" "$series" "$candidate"; do
     test_window "$prefix" x11
     timeout -k 1 10 glxinfo -B >"$out/glx-${prefix##*/}.log" 2>&1 || status=1
     grep -E 'OpenGL renderer string: .*softpipe' "$out/glx-${prefix##*/}.log" || { cat "$out/glx-${prefix##*/}.log"; status=1; }
+    if [[ "$prefix" == "$series" ]]; then
+        EGL_PLATFORM=surfaceless timeout -k 1 10 build/copy-render "$out/frame.rgba"
+        timeout -k 1 10 build/copy-present "$out/frame.rgba"
+        # Optional local reference from an earlier run, never generated on hardware here.
+        if [[ -f tests/test4-copy/frame-gpu.rgba ]]; then
+            cmp "$out/frame.rgba" tests/test4-copy/frame-gpu.rgba
+            echo "PASS: saved RGBA frame matches software readback"
+        fi
+    fi
 done
 exit "$status"

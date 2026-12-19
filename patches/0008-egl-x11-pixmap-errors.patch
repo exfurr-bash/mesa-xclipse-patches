@@ -1,0 +1,69 @@
+diff --git a/src/egl/drivers/dri2/platform_x11_dri3.c b/src/egl/drivers/dri2/platform_x11_dri3.c
+--- a/src/egl/drivers/dri2/platform_x11_dri3.c
++++ b/src/egl/drivers/dri2/platform_x11_dri3.c
+@@ -287,6 +287,16 @@
+              : EGL_FALSE;
+ }
+ 
++/* Before the loader takes ownership, EGL must release all reply fds. */
++static void
++dri3_close_pixmap_fds(int *fds, unsigned count)
++{
++   if (fds) {
++      for (unsigned i = 0; i < count; i++)
++         close(fds[i]);
++   }
++}
++
+ static _EGLImage *
+ dri3_create_image_khr_pixmap(_EGLDisplay *disp, _EGLContext *ctx,
+                              EGLClientBuffer buffer, const EGLint *attr_list)
+@@ -311,6 +321,8 @@
+    if (fourcc == DRM_FORMAT_INVALID) {
+       _eglError(EGL_BAD_PARAMETER,
+                 "dri3_create_image_khr: unsupported pixmap depth");
++      dri3_close_pixmap_fds(xcb_dri3_buffer_from_pixmap_reply_fds(
++                               dri2_dpy->conn, bp_reply), bp_reply->nfd);
+       free(bp_reply);
+       return EGL_NO_IMAGE_KHR;
+    }
+@@ -318,6 +330,8 @@
+    dri2_img = malloc(sizeof *dri2_img);
+    if (!dri2_img) {
+       _eglError(EGL_BAD_ALLOC, "dri3_create_image_khr");
++      dri3_close_pixmap_fds(xcb_dri3_buffer_from_pixmap_reply_fds(
++                               dri2_dpy->conn, bp_reply), bp_reply->nfd);
+       free(bp_reply);
+       return EGL_NO_IMAGE_KHR;
+    }
+@@ -329,6 +343,12 @@
+       dri2_img);
+ 
+    free(bp_reply);
++
++   if (!dri2_img->dri_image) {
++      _eglError(EGL_BAD_ATTRIBUTE, "dri3_create_image_khr");
++      free(dri2_img);
++      return EGL_NO_IMAGE_KHR;
++   }
+ 
+    return &dri2_img->base;
+ }
+@@ -359,6 +379,8 @@
+    if (fourcc == DRM_FORMAT_INVALID) {
+       _eglError(EGL_BAD_PARAMETER,
+                 "dri3_create_image_khr: unsupported pixmap depth");
++      dri3_close_pixmap_fds(xcb_dri3_buffers_from_pixmap_reply_fds(
++                               dri2_dpy->conn, bp_reply), bp_reply->nfd);
+       free(bp_reply);
+       return EGL_NO_IMAGE_KHR;
+    }
+@@ -366,6 +388,8 @@
+    dri2_img = malloc(sizeof *dri2_img);
+    if (!dri2_img) {
+       _eglError(EGL_BAD_ALLOC, "dri3_create_image_khr");
++      dri3_close_pixmap_fds(xcb_dri3_buffers_from_pixmap_reply_fds(
++                               dri2_dpy->conn, bp_reply), bp_reply->nfd);
+       free(bp_reply);
+       return EGL_NO_IMAGE_KHR;
+    }

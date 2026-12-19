@@ -5,8 +5,9 @@ cd "$(dirname "$0")"
 workspace="$HOME"
 bash build.sh
 [[ -x "build/xvfb$PREFIX/bin/Xvfb" || -x "$(command -v Xvfb)" ]] &&
-[[ -f build/candidate/lib/libEGL_mesa.so &&
-   -f build/candidate/lib/libGLX_mesa.so ]] || { echo "Consulte README.md para preparar a pasta build"; exit 2; }
+[[ -f build/series/lib/libEGL_mesa.so && -f build/series/lib/libGLX_mesa.so &&
+   -f build/guarded/lib/libEGL_mesa.so &&
+   -f build/guarded/lib/libGLX_mesa.so ]] || { echo "Consulte README.md para preparar a pasta build"; exit 2; }
 out="$(mktemp -d "$PWD/result.XXXXXX")"
 echo "$out"
 env -i HOME="$out" AUDIT_WORKSPACE="$workspace" PATH="$PREFIX/bin:/system/bin" PREFIX="$PREFIX" TMPDIR="$TMPDIR" \
@@ -20,7 +21,10 @@ env -i HOME="$out" AUDIT_WORKSPACE="$workspace" PATH="$PREFIX/bin:/system/bin" P
     }
 cat "$out/session.log"
 test -s "$out/trace"
-for library in "$PWD/build/candidate/lib/"lib{EGL,GLX}_mesa.so.0 "$HOME"/opt/mesa-xclipse{,-full}/lib/libEGL_mesa.so.0 "$HOME/opt/mesa-xclipse-full/lib/libGLX_mesa.so.0"; do
+for library in "$PWD/build/"{series,guarded}/lib/libgallium-26.3.0-devel.so \
+               "$PWD/build/"{series,guarded}/lib/lib{EGL,GLX}_mesa.so.0 \
+               "$HOME"/opt/mesa-xclipse{,-full}/lib/libEGL_mesa.so.0 \
+               "$HOME/opt/mesa-xclipse-full/lib/libGLX_mesa.so.0"; do
     grep -F "$library" "$out/trace" | grep -qE ' = [0-9]+$' || { echo "Missing loader evidence: $library"; exit 1; }
 done
 if grep -E '/dev/(dri/|mali|kgsl|sgpu)|DRM_IOCTL|killed by SIG(SEGV|ABRT)' "$out/trace"; then

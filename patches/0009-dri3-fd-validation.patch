@@ -1,0 +1,41 @@
+diff --git a/src/gallium/frontends/dri/loader_dri3_helper.c b/src/gallium/frontends/dri/loader_dri3_helper.c
+--- a/src/gallium/frontends/dri/loader_dri3_helper.c
++++ b/src/gallium/frontends/dri/loader_dri3_helper.c
+@@ -1827,6 +1827,14 @@
+     */
+    fds = xcb_dri3_buffer_from_pixmap_reply_fds(c, bp_reply);
+ 
++   if (!fds || bp_reply->nfd != 1) {
++      if (fds) {
++         for (unsigned i = 0; i < bp_reply->nfd; i++)
++            close(fds[i]);
++      }
++      return NULL;
++   }
++
+    stride = bp_reply->stride;
+    offset = 0;
+ 
+@@ -1872,10 +1880,19 @@
+    unsigned                              error;
+    int                                   i;
+ 
+-   if (bp_reply->nfd > 4)
++   fds = xcb_dri3_buffers_from_pixmap_reply_fds(c, bp_reply);
++   /* length counts 32-bit words following the fixed header. Each plane
++    * supplies one stride and one offset. Fds are sent out of band.
++    */
++   if (!fds || !bp_reply->nfd || bp_reply->nfd > ARRAY_SIZE(strides) ||
++       bp_reply->length < 2u * bp_reply->nfd) {
++      if (fds) {
++         for (unsigned i = 0; i < bp_reply->nfd; i++)
++            close(fds[i]);
++      }
+       return NULL;
+-
+-   fds = xcb_dri3_buffers_from_pixmap_reply_fds(c, bp_reply);
++   }
++
+    strides_in = xcb_dri3_buffers_from_pixmap_strides(bp_reply);
+    offsets_in = xcb_dri3_buffers_from_pixmap_offsets(bp_reply);
+    for (i = 0; i < bp_reply->nfd; i++) {

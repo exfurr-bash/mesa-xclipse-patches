@@ -25,10 +25,26 @@ while IFS= read -r patch; do
     patches+=("$ROOT/patches/$patch")
 done < "$ROOT/patches/series"
 
+# Later patches depend on earlier ones. A single --check invocation checks
+# each input against the original index, so simulate the series in order.
 echo "Checking patch compatibility..."
-git apply --index --check "${patches[@]}"
-
+tmp="$(mktemp -d)"
+cleanup() {
+    local f
+    for f in "$tmp/index" "$tmp/index.lock" "$tmp/series.diff"; do
+        [[ ! -f "$f" ]] || unlink "$f"
+    done
+    rmdir -- "$tmp"
+}
+trap cleanup EXIT
+(
+    export GIT_INDEX_FILE="$tmp/index"
+    git read-tree "$BASE"
+    for patch in "${patches[@]}"; do
+        git apply --cached "$patch"
+    done
+    git diff --cached --binary --no-ext-diff --no-textconv --no-renames "$BASE" > "$tmp/series.diff"
+)
 echo "Applying Xclipse patches..."
-git apply --index "${patches[@]}"
-
+git apply --index "$tmp/series.diff"
 echo "All patches applied successfully."

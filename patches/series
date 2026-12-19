@@ -4,3 +4,6 @@
 0004-shared-infrastructure.patch
 0005-dri3-x11-glx-egl.patch
 0006-build-and-compatibility.patch
+0007-xclipse-prime-guard.patch
+0008-egl-x11-pixmap-errors.patch
+0009-dri3-fd-validation.patch

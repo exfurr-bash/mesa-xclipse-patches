@@ -1,10 +1,10 @@
 # Até onde o Mesa pode evitar o pânico do SGPU?
 
-**Estado em 18 de dezembro de 2026 · Xclipse 530 (TITAN) · Kernel 6.1.162**
+**Estado em 19 de dezembro de 2026 · Xclipse 530 (TITAN) · Kernel 6.1.162**
 
 O Mesa pode impedir uma importação de buffer que passe por ele, desde que decida recusá-la **antes de chamar o driver**. Isso pode evitar a falha nesse caminho. O compositor, o backend de exibição e outras bibliotecas também podem importar buffers diretamente. A correção da falha no SGPU depende do fornecedor do kernel.
 
-A política descrita abaixo é uma proposta. Nenhuma versão acelerada foi validada como segura no aparelho afetado.
+A tag `xclipse-x11-wayland-test.2` aplica a proteção por padrão. A execução acelerada no aparelho afetado continua sem validação de segurança.
 
 ## Evidências da sessão
 
@@ -12,7 +12,7 @@ Uma segunda análise, com acesso somente de leitura aos registros de reset da Sa
 
 Esse dado identifica o local da falha no kernel. Ainda faltam a origem do DMA-BUF, a biblioteca que solicitou a importação e as características do buffer nesse instante. Não há evidência suficiente para identificar qual dos buffers vistos nos logs do Anland estava envolvido, nem para atribuir o problema a um acesso incorreto de um shader à memória da GPU.
 
-### Eventos distintos no mesmo dia
+### Eventos de 18 de dezembro de 2026
 
 Os horários abaixo são locais, em UTC−5. O horário do registro de inicialização é posterior ao pânico.
 
@@ -25,37 +25,34 @@ Os horários abaixo são locais, em UTC−5. O horário do registro de inicializ
 
 Uma biblioteca carregada no processo não comprova que ela causou a queda. Ao comparar sessões, registrar separadamente as bibliotecas do cliente e do compositor. Os relatórios brutos e os identificadores de processos ficam fora do repositório.
 
-## Onde uma proteção pode funcionar
+## O que mudou na test.2
 
-O [DRM PRIME no Linux 6.1](https://docs.kernel.org/6.1/gpu/drm-mm.html#prime-buffer-sharing) permite compartilhar buffers por descritores DMA-BUF. A conversão do descritor em um identificador local pode acionar a importação pelo driver do dispositivo. Se o kernel falhar durante a chamada, o processo não recebe um erro para tratar.
+No [DRM PRIME do Linux 6.1](https://docs.kernel.org/6.1/gpu/drm-mm.html#prime-buffer-sharing), converter um descritor DMA-BUF em um identificador local pode acionar a importação pelo driver. Se o kernel falhar dentro da chamada, o Mesa não recebe um erro para tratar. Por isso, o [patch 0007](../patches/0007-xclipse-prime-guard.patch) decide antes de chamar a libdrm. Ele não faz uma importação de teste.
 
-| Componente | Ponto a revisar | Decisão proposta |
-| --- | --- | --- |
-| AMD comum | `src/amd/common/ac_linux_drm.c`, função `ac_drm_bo_import` | Centralizar a decisão sobre importações externas antes de encaminhá-las à libdrm. |
-| RadeonSI e Gallium | `src/gallium/winsys/amdgpu/drm/amdgpu_bo.c` | Cobrir também a conversão direta por `drmPrimeFDToHandle` no caminho KMS. Uma proteção só na função comum deixaria esse caso de fora. |
-| RADV | `src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c` | Aplicar a mesma decisão à criação de buffers e às consultas de propriedades que importam um descritor internamente. |
-| EGL e apresentação | `src/egl/drivers/dri2/platform_wayland.c` e `platform_x11_dri3.c` | Negociar um caminho compatível antes de criar a superfície. Informar a falha ao cliente se o compartilhamento solicitado for indispensável. |
-| KWin e Anland | Fronteira entre compositor e backend de exibição | Verificar separadamente as importações que não passam pelo Mesa. |
+A camada AMD bloqueia a operação quando identifica `AC_XCLIPSE_530`, `AC_XCLIPSE_UNKNOWN` ou uma plataforma Android correspondente. A verificação da plataforma aceita `s5e8845` em `ro.soc.model` ou `ro.hardware`, ou `erd8845` em `ro.board.platform`. Esses valores também ativam a proteção em caminhos genéricos sem acesso ao modelo AMD. Essa decisão afeta todos os dispositivos usados nesses caminhos na plataforma correspondente. Se as propriedades faltarem ou forem diferentes, os caminhos genéricos ficam sem essa cobertura.
 
-O [patch de tratamento de erros AMD](patches/03-amd-import-errors.patch) trata a falha na obtenção de um identificador KMS **depois** da importação. Ajuda a liberar recursos e a evitar o uso de um identificador inválido. Não protege a chamada na qual o kernel entrou em pânico.
-
-## Política conservadora proposta
-
-1. **Limitar o escopo.** Identificar o dispositivo e o driver afetados. Evitar alterar o comportamento de todas as GPUs AMD com base apenas na versão DRM.
-2. **Recusar o que não foi validado.** Enquanto faltar uma combinação comprovadamente compatível, bloquear importações externas no modo conservador. Formato, modificador, dimensões e planos coerentes são verificações úteis, mas insuficientes para provar que o SGPU aceitará o buffer. Evitar importar um buffer apenas para descobrir se ele é compatível.
-3. **Escolher a apresentação antes de renderizar.** No Wayland, considerar `wl_shm` entre cliente e compositor. No X11, usar apresentação por software quando disponível. A cópia pode aumentar o uso de CPU e a latência. O compositor ainda pode usar a GPU na saída para o Android.
-4. **Preservar o contrato da API.** Se a aplicação exige memória externa compartilhada, devolver um erro compatível com a API. Uma cópia privada não preserva automaticamente o compartilhamento nem a sincronização. A combinação de renderização local acelerada com cópia por CPU ainda precisa de avaliação.
-5. **Registrar a decisão.** Em diagnóstico local, guardar componente, versão, tipo de operação e motivo da recusa. Evitar conteúdo de buffers, endereços, descritores numéricos e identificadores pessoais.
-
-## Como avaliar a proposta sem usar a GPU
-
-A [verificação existente](README.md) cobre janelas, leitura de pixels, trocas de buffers, redimensionamento, simulação de falha de alocação e negociação de XFixes. Ela não testa uma política de bloqueio de importações.
-
-| Teste ainda necessário | Critério de aprovação |
+| Caminho | Comportamento na série padrão |
 | --- | --- |
-| Substituir as chamadas de importação por funções simuladas com contadores | Para toda entrada recusada, nenhuma chamada chega à função de importação, inclusive em consultas RADV e conversões KMS. |
-| Simular erros e repetir a criação e destruição de recursos | Cada caminho devolve o erro esperado, preserva a propriedade dos descritores e libera as referências que adquiriu. |
-| Simular seleção de dispositivo | A política afeta somente a configuração pretendida. Os demais dispositivos mantêm o comportamento anterior. |
-| Testar apresentação por software com compositor e cliente isolados | Os quadros e o redimensionamento continuam corretos. O rastreamento confirma que nenhuma chamada DRM real foi necessária. |
+| AMD comum | `ac_drm_bo_import` zera a saída e retorna `-EOPNOTSUPP` para importações por FD ou nome GEM. Preserva o descritor recebido. |
+| Gallium e RadeonSI | Recusa importar, exportar por nome GEM ou converter para KMS entre descritores diferentes. Permite reutilizar o handle KMS no mesmo descritor. Retira a capacidade de importar DMA-BUF. |
+| RADV | Recusa a criação por FD e a consulta que importava o FD para obter propriedades. Ajusta os recursos anunciados para buffers e imagens, inclusive AHB. Mantém separada a memória do host. |
+| KMS por software, renderonly, Zink e apresentação direta Vulkan | Antecipa a falha antes das conversões diretas de FD para handle nos pontos alterados, conforme as propriedades Android. |
+| EGL/X11 e DRI3 | [0008](../patches/0008-egl-x11-pixmap-errors.patch) libera os descritores em falhas anteriores à entrega ao loader e recusa imagens nulas. [0009](../patches/0009-dri3-fd-validation.patch) exige um FD no caminho simples e de um a quatro no múltiplo, com espaço para strides e offsets. |
 
-Manter a reprodução acelerada suspensa no aparelho afetado. Antes de retomar testes com hardware, obter revisão do fornecedor para a falha do SGPU e verificar separadamente os caminhos do compositor e do backend de exibição.
+O [patch opcional 03](patches/03-amd-import-errors.patch) ainda trata falhas na conversão KMS **após** uma importação permitida. Esse tratamento só funciona quando o kernel devolve o controle ao processo.
+
+## Evidência nova e limites
+
+- O registro local de EGL sem superfície mostra RadeonSI TITAN e OpenGL ES 3.2. Não identifica de forma suficiente os patches em execução. Não exercita a apresentação de uma janela nem a importação que falhou no KWin.
+- A revisão local `test3-v6` combinou 0007, o patch de XFixes, 0008 v5 e 0009. O registro mostra janelas com Softpipe. Na test.2, as correções de pixmap e descritores entram na série padrão. A seleção local de dispositivo EGL foi separada no [opcional 04](patches/04-egl-x11-local-render.patch), que depende de 01. Ela só foi verificada com chamadas simuladas.
+- No [código do Termux:X11 examinado](https://github.com/termux/termux-x11/blob/707567901d8412f68eacef384b918fcb609d7dc8/lorie/src/main/cpp/lorie/xserver/InitOutput.c#L1350-L1432), a tabela DRI3 registra a recepção de pixmaps, não oferece uma função de abertura de dispositivo e usa `FalseNoop` para a saída de FDs de pixmap. A recepção rejeita mais de um FD. Anunciar DRI3, por si só, não confirma compatibilidade com o caminho de EGL. A versão instalada pode diferir.
+- O teste de cópia com Softpipe produziu o mesmo RGBA de 64 × 64 do arquivo local identificado como quadro de GPU. Após `XPutImage` e `XGetImage` em Xvfb, os 4.096 pixels RGB estavam corretos. Esse ensaio verifica a cópia explícita. O Mesa não passa automaticamente a copiar a apresentação por CPU.
+- Na retomada, o `su` do Termux não localizou um executável de root. A confirmação do pânico vem da leitura anterior. Não foi possível atualizar os registros protegidos nessa etapa.
+
+## Como interpretar os testes
+
+Os [testes isolados](README.md) exercitam as funções alteradas com contadores, descritores locais e chamadas simuladas. As recusas AMD não chegaram à função de importação da libdrm. Nos casos X11, o destinatário fecha os descritores recebidos exatamente uma vez. Os testes de janela usam Softpipe com bloqueio de ioctls DRM. O rastreamento não mostrou abertura de dispositivo da GPU. Esses resultados têm escopo limitado aos casos exercitados.
+
+Um aplicativo que exige memória externa pode falhar ao abrir ou apresentar uma janela. Uma cópia não preserva automaticamente o compartilhamento ou a sincronização. A exportação ainda permitida pode levar outro processo a importar o buffer. KWin, Anland, o servidor X, outras versões do Mesa e bibliotecas externas podem chamar o driver diretamente. A proteção também não cobre outras causas de pânico.
+
+Manter suspensa a reprodução acelerada do incidente no aparelho afetado. A próxima investigação deve identificar a biblioteca que fez a importação no compositor, revisar a fronteira com o backend Android e obter do fornecedor a correção do SGPU.

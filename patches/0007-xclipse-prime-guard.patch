@@ -1,0 +1,298 @@
+diff --git a/src/amd/common/ac_linux_drm.c b/src/amd/common/ac_linux_drm.c
+--- a/src/amd/common/ac_linux_drm.c
++++ b/src/amd/common/ac_linux_drm.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include "util/os_drm.h"
++#include "util/u_xclipse_prime.h"
+ #include "ac_linux_drm.h"
+ #include "util/simple_mtx.h"
+ #include "util/os_misc.h"
+@@ -1083,10 +1084,25 @@
+    return amdgpu_bo_export(bo.abo, type, shared_handle);
+ }
+ 
+-int ac_drm_bo_import(ac_drm_device *dev, enum amdgpu_bo_handle_type type,
+-                     uint32_t shared_handle, struct ac_drm_bo_import_result *output)
++bool
++ac_drm_block_prime_import(const struct radeon_info *gpu)
++{
++   return gpu->xclipse_model == AC_XCLIPSE_530 ||
++          gpu->xclipse_model == AC_XCLIPSE_UNKNOWN ||
++          u_xclipse_block_prime_import();
++}
++
++int ac_drm_bo_import(ac_drm_device *dev, const struct radeon_info *gpu,
++                     enum amdgpu_bo_handle_type type, uint32_t shared_handle,
++                     struct ac_drm_bo_import_result *output)
+ {
+    int r;
++
++   /* libdrm can also use PRIME internally for legacy GEM names. */
++   if (ac_drm_block_prime_import(gpu)) {
++      *output = (struct ac_drm_bo_import_result){0};
++      return -EOPNOTSUPP;
++   }
+ 
+ #ifdef HAVE_AMDGPU_VIRTIO
+    if (dev->is_virtio) {
+diff --git a/src/amd/common/ac_linux_drm.h b/src/amd/common/ac_linux_drm.h
+--- a/src/amd/common/ac_linux_drm.h
++++ b/src/amd/common/ac_linux_drm.h
+@@ -435,7 +435,9 @@
+                          ac_drm_bo *bo) TAIL;
+ MESAPROC int ac_drm_bo_export(ac_drm_device *dev, ac_drm_bo bo,
+                           enum amdgpu_bo_handle_type type, uint32_t *shared_handle) TAIL;
+-MESAPROC int ac_drm_bo_import(ac_drm_device *dev, enum amdgpu_bo_handle_type type,
++MESAPROC bool ac_drm_block_prime_import(const struct radeon_info *gpu) TAILB;
++MESAPROC int ac_drm_bo_import(ac_drm_device *dev, const struct radeon_info *gpu,
++                          enum amdgpu_bo_handle_type type,
+                           uint32_t shared_handle, struct ac_drm_bo_import_result *output) TAIL;
+ MESAPROC int ac_drm_create_bo_from_user_mem(ac_drm_device *dev, void *cpu,
+                                         uint64_t size, ac_drm_bo *bo) TAIL;
+diff --git a/src/amd/vulkan/radv_formats.c b/src/amd/vulkan/radv_formats.c
+--- a/src/amd/vulkan/radv_formats.c
++++ b/src/amd/vulkan/radv_formats.c
+@@ -26,6 +26,7 @@
+ #include "util/half_float.h"
+ #include "ac_drm_fourcc.h"
+ #include "ac_formats.h"
++#include "ac_linux_drm.h"
+ 
+ uint32_t
+ radv_translate_buffer_numformat(const struct util_format_description *desc, int first_non_void)
+@@ -1323,6 +1324,18 @@
+       break;
+    }
+ 
++   /* AHB allocations also use the dma-buf import path. */
++   if (handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT &&
++       ac_drm_block_prime_import(&pdev->info)) {
++      if (handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID) {
++         flags = 0;
++         compat_flags = 0;
++      } else {
++         flags &= ~VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
++      }
++      export_flags = 0;
++   }
++
+    *external_properties = (VkExternalMemoryProperties){
+       .externalMemoryFeatures = flags,
+       .exportFromImportedHandleTypes = export_flags,
+@@ -1656,12 +1669,17 @@
+    VkExternalMemoryFeatureFlagBits flags = 0;
+    VkExternalMemoryHandleTypeFlags export_flags = 0;
+    VkExternalMemoryHandleTypeFlags compat_flags = 0;
++   VK_FROM_HANDLE(radv_physical_device, pdev, physicalDevice);
+    switch (pExternalBufferInfo->handleType) {
+    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT:
+    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT:
+       flags = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT | VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+       compat_flags = export_flags =
+          VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT | VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++      if (ac_drm_block_prime_import(&pdev->info)) {
++         flags &= ~VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
++         export_flags = 0;
++      }
+       break;
+    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT:
+       flags = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
+@@ -1290,7 +1290,7 @@
+    if (!bo)
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+ 
+-   r = ac_drm_bo_import(ws->dev, type, fd, &result);
++   r = ac_drm_bo_import(ws->dev, &ws->info, type, fd, &result);
+    if (r) {
+       vk_result = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+       goto error;
+@@ -1406,7 +1406,7 @@
+    *domains = 0;
+    *flags = 0;
+ 
+-   r = ac_drm_bo_import(ws->dev, amdgpu_bo_handle_type_dma_buf_fd, fd, &result);
++   r = ac_drm_bo_import(ws->dev, &ws->info, amdgpu_bo_handle_type_dma_buf_fd, fd, &result);
+    if (r)
+       return false;
+ 
+diff --git a/src/gallium/auxiliary/renderonly/renderonly.c b/src/gallium/auxiliary/renderonly/renderonly.c
+--- a/src/gallium/auxiliary/renderonly/renderonly.c
++++ b/src/gallium/auxiliary/renderonly/renderonly.c
+@@ -30,6 +30,7 @@
+ #include <fcntl.h>
+ #include <stdio.h>
+ #include <xf86drm.h>
++#include "util/u_xclipse_prime.h"
+ 
+ #include "frontend/drm_driver.h"
+ #include "pipe/p_screen.h"
+@@ -141,6 +142,9 @@
+       .type = WINSYS_HANDLE_TYPE_FD
+    };
+ 
++   if (u_xclipse_block_prime_import())
++      return NULL;
++
+    status = screen->resource_get_handle(screen, NULL, rsc, &handle,
+          PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE);
+    if (!status)
+diff --git a/src/gallium/drivers/radeonsi/si_get.c b/src/gallium/drivers/radeonsi/si_get.c
+--- a/src/gallium/drivers/radeonsi/si_get.c
++++ b/src/gallium/drivers/radeonsi/si_get.c
+@@ -6,6 +6,7 @@
+ 
+ #include <ctype.h>
+ #include "si_pipe.h"
++#include "ac_linux_drm.h"
+ #include "util/u_screen.h"
+ #include <sys/utsname.h>
+ #include "drm-uapi/drm.h"
+@@ -141,6 +142,9 @@
+    if (sscreen->info.is_virtio)
+          caps->dmabuf |= DRM_PRIME_CAP_EXPORT | DRM_PRIME_CAP_IMPORT;
+ 
++   if (ac_drm_block_prime_import(&sscreen->info))
++      caps->dmabuf &= ~DRM_PRIME_CAP_IMPORT;
++
+    caps->graphics = caps->mesh_shader = caps->compute = false;
+ 
+    caps->resource_from_user_memory = !UTIL_ARCH_BIG_ENDIAN && sscreen->info.has_userptr;
+diff --git a/src/gallium/drivers/zink/zink_bo.c b/src/gallium/drivers/zink/zink_bo.c
+--- a/src/gallium/drivers/zink/zink_bo.c
++++ b/src/gallium/drivers/zink/zink_bo.c
+@@ -38,6 +38,7 @@
+ #ifdef HAVE_LIBDRM
+ #define ZINK_USE_DMABUF
+ #include <xf86drm.h>
++#include "util/u_xclipse_prime.h"
+ #endif
+ 
+ struct zink_bo;
+@@ -1212,6 +1213,9 @@
+ zink_bo_get_kms_handle(struct zink_screen *screen, struct zink_bo *bo, int fd, uint32_t *handle)
+ {
+ #ifdef ZINK_USE_DMABUF
++   if (u_xclipse_block_prime_import())
++      return false;
++
+    assert(bo->mem && !bo->u.real.use_reusable_pool);
+    simple_mtx_lock(&bo->u.real.export_lock);
+    list_for_each_entry(struct bo_export, export, &bo->u.real.exports, link) {
+diff --git a/src/gallium/winsys/amdgpu/drm/amdgpu_bo.c b/src/gallium/winsys/amdgpu/drm/amdgpu_bo.c
+--- a/src/gallium/winsys/amdgpu/drm/amdgpu_bo.c
++++ b/src/gallium/winsys/amdgpu/drm/amdgpu_bo.c
+@@ -1611,7 +1611,7 @@
+       return NULL;
+    }
+ 
+-   r = ac_drm_bo_import(aws->dev, type, whandle->handle, &result);
++   r = ac_drm_bo_import(aws->dev, &aws->info, type, whandle->handle, &result);
+    if (r)
+       return NULL;
+ 
+@@ -1729,6 +1729,14 @@
+    enum amdgpu_bo_handle_type type;
+    struct hash_entry *entry;
+    int r;
++
++   /* Cross-fd KMS and legacy flink exports can re-import through PRIME.
++    * Reject before mutating the BO or obtaining a temporary fd.
++    */
++   if ((whandle->type == WINSYS_HANDLE_TYPE_SHARED ||
++        (whandle->type == WINSYS_HANDLE_TYPE_KMS && sws->fd != aws->fd)) &&
++       ac_drm_block_prime_import(&aws->info))
++      return false;
+ 
+    /* Don't allow exports of slab entries and sparse buffers. */
+    if (!is_real_bo(amdgpu_winsys_bo(buffer)))
+diff --git a/src/gallium/winsys/sw/kms-dri/kms_dri_sw_winsys.c b/src/gallium/winsys/sw/kms-dri/kms_dri_sw_winsys.c
+--- a/src/gallium/winsys/sw/kms-dri/kms_dri_sw_winsys.c
++++ b/src/gallium/winsys/sw/kms-dri/kms_dri_sw_winsys.c
+@@ -41,6 +41,7 @@
+ #include <dlfcn.h>
+ #include <fcntl.h>
+ #include <xf86drm.h>
++#include "util/u_xclipse_prime.h"
+ 
+ #include "drm-uapi/drm_fourcc.h"
+ #include "util/compiler.h"
+@@ -235,6 +236,9 @@
+    struct kms_sw_displaytarget *kms_sw_dt;
+    unsigned nblocksy, size;
+ 
++   if (whandle && u_xclipse_block_prime_import())
++      return NULL;
++
+    kms_sw_dt = CALLOC_STRUCT(kms_sw_displaytarget);
+    if (!kms_sw_dt)
+       return NULL;
+@@ -378,6 +382,9 @@
+    uint32_t handle = -1;
+    struct kms_sw_displaytarget * kms_sw_dt;
+    int ret;
++
++   if (u_xclipse_block_prime_import())
++      return NULL;
+ 
+    ret = drmPrimeFDToHandle(kms_sw->fd, fd, &handle);
+ 
+diff --git a/src/util/u_xclipse_prime.h b/src/util/u_xclipse_prime.h
+new file mode 100644
+--- /dev/null
++++ b/src/util/u_xclipse_prime.h
+@@ -0,0 +1,29 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef U_XCLIPSE_PRIME_H
++#define U_XCLIPSE_PRIME_H
++
++#include <stdbool.h>
++#ifdef __ANDROID__
++#include <string.h>
++#include <sys/system_properties.h>
++#endif
++
++/* Test-series policy for Exynos 1480. The import itself may panic SGPU.
++ * Do not probe a dma-buf to decide whether it is safe to import.
++ * Generic display paths have no radeon_info. Check read-only properties
++ * independently so an unrecognised SoC string cannot hide a board match.
++ */
++static inline bool
++u_xclipse_block_prime_import(void)
++{
++#ifdef __ANDROID__
++   char value[PROP_VALUE_MAX];
++   return (__system_property_get("ro.soc.model", value) > 0 && !strcmp(value, "s5e8845")) ||
++          (__system_property_get("ro.hardware", value) > 0 && !strcmp(value, "s5e8845")) ||
++          (__system_property_get("ro.board.platform", value) > 0 && !strcmp(value, "erd8845"));
++#else
++   return false;
++#endif
++}
++
++#endif
+diff --git a/src/vulkan/wsi/wsi_common_display.c b/src/vulkan/wsi/wsi_common_display.c
+--- a/src/vulkan/wsi/wsi_common_display.c
++++ b/src/vulkan/wsi/wsi_common_display.c
+@@ -62,6 +62,7 @@
+ #include <stdbool.h>
+ #include <math.h>
+ #include <xf86drm.h>
++#include "util/u_xclipse_prime.h"
+ #include <xf86drmMode.h>
+ #ifdef HAVE_LIBUDEV
+ #include <libudev.h>
+@@ -1781,6 +1782,9 @@
+       (struct wsi_display_swapchain *) drv_chain;
+    struct wsi_display *wsi = chain->wsi;
+ 
++   if (u_xclipse_block_prime_import())
++      return VK_ERROR_INITIALIZATION_FAILED;
++
+    VkResult result = wsi_create_image(&chain->base, &chain->base.image_info,
+                                       &image->base);
+    if (result != VK_SUCCESS)

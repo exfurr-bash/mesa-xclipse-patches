@@ -8,3 +8,5 @@ wayland-scanner client-header "$xml" build/xdg-shell-client-protocol.h
 wayland-scanner private-code "$xml" build/xdg-shell.c
 clang -Wall -Werror -Ibuild window.c build/xdg-shell.c -o build/window $(pkg-config --cflags --libs egl glesv2 wayland-client wayland-egl x11)
 clang -shared -fPIC -Wall -Werror $(pkg-config --cflags libdrm) hide-devices.c -o build/hide-devices.so
+clang -Wall -Werror copy-render.c -o build/copy-render $(pkg-config --cflags --libs egl glesv2)
+clang -Wall -Werror copy-present.c -o build/copy-present $(pkg-config --cflags --libs x11)

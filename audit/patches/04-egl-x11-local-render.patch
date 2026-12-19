@@ -1,0 +1,42 @@
+diff --git a/src/egl/drivers/dri2/platform_x11_dri3.c b/src/egl/drivers/dri2/platform_x11_dri3.c
+--- a/src/egl/drivers/dri2/platform_x11_dri3.c
++++ b/src/egl/drivers/dri2/platform_x11_dri3.c
+@@ -30,7 +30,7 @@
+ #include <xcb/present.h>
+ #include <xcb/xcb.h>
+ 
+-#if defined(HAVE_WAYLAND_PLATFORM)
++#if defined(HAVE_WAYLAND_PLATFORM) || defined(__ANDROID__)
+ #include "util/libdrm.h"
+ #endif
+ #include "drm-uapi/drm_fourcc.h"
+@@ -528,6 +528,29 @@
+ {
+    dri2_dpy->fd_render_gpu =
+       x11_dri3_open(dri2_dpy->conn, dri2_dpy->screen->root, 0);
++
++#ifdef __ANDROID__
++   if (dri2_dpy->fd_render_gpu < 0 && !swrast &&
++       !xcb_connection_has_error(dri2_dpy->conn)) {
++      const char *node = getenv("MESA_XCLIPSE_DRM_DEVICE");
++      const xcb_query_extension_reply_t *dri3 =
++         xcb_get_extension_data(dri2_dpy->conn, &xcb_dri3_id);
++      const xcb_query_extension_reply_t *present =
++         xcb_get_extension_data(dri2_dpy->conn, &xcb_present_id);
++      if (node && *node && dri3 && dri3->present && present && present->present &&
++          x11_dri3_check_xfixes(dri2_dpy->conn) &&
++          !xcb_connection_has_error(dri2_dpy->conn)) {
++         int fd = open(node, O_RDWR | O_CLOEXEC);
++         if (fd >= 0) {
++            if (drmGetNodeTypeFromFd(fd) == DRM_NODE_RENDER)
++               dri2_dpy->fd_render_gpu = fd;
++            else
++               close(fd);
++         }
++      }
++   }
++#endif
++
+    if (dri2_dpy->fd_render_gpu < 0) {
+       int conn_error = xcb_connection_has_error(dri2_dpy->conn);
+       if (!swrast) {
