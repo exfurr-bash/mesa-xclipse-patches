@@ -2,6 +2,8 @@ Mesa Xclipse Patchset
 
 [Revisão de X11 e Wayland, testes por software e patches opcionais](audit/README.md)
 
+[O que o Mesa pode evitar no pânico do SGPU](audit/mitigacao-sgpu.md)
+
 The SGPU kernel panic remains unresolved. The software-only checks and proposed patches in `audit/` are separate from the installation series. Avoid accelerated testing on the affected device.
 
 A structured patch series integrating native Samsung Xclipse GPU support into the complete upstream Mesa source tree for Termux on Android.

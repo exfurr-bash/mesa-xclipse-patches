@@ -6,7 +6,9 @@ Os testes de janela passaram com Softpipe no Xvfb e no Weston. O pânico do kern
 
 ## O que os registros permitem concluir
 
-O [registro do incidente do Plasma Mobile](https://github.com/exfurr-bash/anland-termux/blob/19ff71b2c8ee591b6a287c1cc8f9922a29072bdf/docs/plasma-mobile-xclipse.md) descreve uma exceção fatal no módulo Samsung SGPU durante uma importação DRM PRIME com KWin ativo. A análise atual teve acesso ao relato e aos logs de aplicações. O dump original e os registros protegidos de reset não estavam acessíveis à sessão do Termux. O trecho local de kernel contém solicitações de frequência da GPU.
+O [registro do incidente do Plasma Mobile](https://github.com/exfurr-bash/anland-termux/blob/19ff71b2c8ee591b6a287c1cc8f9922a29072bdf/docs/plasma-mobile-xclipse.md) descreve uma exceção fatal no módulo Samsung SGPU durante uma importação DRM PRIME com KWin ativo. A consulta posterior, somente de leitura, aos registros de reset da Samsung confirmou a falha de paginação no módulo `sgpu` durante a importação. O processo em execução era `kwin_wayland`. O registro não identifica quem produziu o buffer.
+
+A [análise da mitigação no Mesa](mitigacao-sgpu.md) separa o pânico das quedas de aplicativos, explica por que a decisão precisa ocorrer antes da importação e propõe testes sem GPU.
 
 Os logs de KWin e Anland mostram quatro buffers importados e a conclusão de um primeiro quadro com uma fence válida. Não há correlação suficiente para atribuir a falha a esses buffers, ao Mesa ou a uma aplicação específica. Também faltam a origem do DMA-BUF e as versões exatas das bibliotecas carregadas no instante do pânico.
 
