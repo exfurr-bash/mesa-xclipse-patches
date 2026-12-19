@@ -54,7 +54,14 @@ for prefix in "$full" "$series" "$candidate"; do
     grep -E 'OpenGL renderer string: .*softpipe' "$out/glx-${prefix##*/}.log" || { cat "$out/glx-${prefix##*/}.log"; status=1; }
     if [[ "$prefix" == "$series" ]]; then
         EGL_PLATFORM=surfaceless timeout -k 1 10 build/copy-render "$out/frame.rgba"
-        timeout -k 1 10 build/copy-present "$out/frame.rgba"
+        frame="$out/frame.rgba"
+        if [[ -f "$out/replay.rgba" ]]; then
+            cmp "$frame" "$out/replay.rgba"
+            frame="$out/replay.rgba"
+            echo "PASS: replay matches fresh Softpipe frame"
+        fi
+        timeout -k 1 10 build/copy-present "$frame"
+        (cd "$out" && timeout -k 1 10 "$OLDPWD/build/copy-wayland" "$frame")
         # Optional local reference from an earlier run, never generated on hardware here.
         if [[ -f tests/test4-copy/frame-gpu.rgba ]]; then
             cmp "$out/frame.rgba" tests/test4-copy/frame-gpu.rgba

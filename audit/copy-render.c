@@ -42,7 +42,15 @@ int main(int argc, char **argv) {
         return 3;
 
     const char *renderer = (const char *)glGetString(GL_RENDERER);
+#ifdef AUDIT_TITAN
+    if (!renderer || !strstr(renderer, "radeonsi") || !strstr(renderer, "titan")) {
+        fprintf(stderr, "Unexpected renderer: %s\n", renderer ? renderer : "none");
+        return 9;
+    }
+    printf("OpenGL ES: %s\n", glGetString(GL_VERSION));
+#else
     if (!renderer || !strstr(renderer, "softpipe")) return 9;
+#endif
     printf("Renderer: %s\n", renderer);
 
     const char *vs =
@@ -101,7 +109,31 @@ int main(int argc, char **argv) {
         -1.0f,  3.0f
     };
 
+    unsigned char pixels[64 * 64 * 4];
     glViewport(0, 0, 64, 64);
+#ifdef AUDIT_TITAN
+    // Vary the boundary on each pass to catch stale or misplaced readbacks.
+    for (int i = 0; i < 6; ++i) {
+        int split = 3 + 11 * i;
+        glDisable(GL_SCISSOR_TEST);
+        glClearColor(0, 0, 1, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(0, 0, split, 64);
+        glClearColor(1, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glReadPixels(0, 0, 64, 64, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        if (glGetError() != GL_NO_ERROR) return 10;
+        for (int j = 0; j < 64 * 64; ++j) {
+            const unsigned char *p = pixels + j * 4;
+            int red = j % 64 < split ? 255 : 0;
+            if (p[0] != red || p[1] || p[2] != 255 - red || p[3] != 255)
+                return 11;
+        }
+    }
+    glDisable(GL_SCISSOR_TEST);
+    puts("PASS: 6 scissor readbacks, 24576 RGBA pixels");
+#endif
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
     glUseProgram(program);
@@ -111,9 +143,6 @@ int main(int argc, char **argv) {
     glFinish();
 
     puts("Draw call: OK");
-
-
-    unsigned char pixels[64 * 64 * 4];
 
     glReadPixels(0, 0, 64, 64,
                  GL_RGBA, GL_UNSIGNED_BYTE, pixels);

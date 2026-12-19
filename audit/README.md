@@ -4,6 +4,10 @@
 
 Os testes de janela passaram com Softpipe no Xvfb e no Weston. O pânico do kernel continua sem correção validada. Na versão `test.2`, a série padrão inclui a [proteção de importação PRIME](../patches/0007-xclipse-prime-guard.patch). Os patches [0008](../patches/0008-egl-x11-pixmap-errors.patch) e [0009](../patches/0009-dri3-fd-validation.patch) tratam erros de pixmaps EGL e validam respostas DRI3. Os quatro patches de `audit/patches` são opcionais.
 
+## Rodada com GPU em 19 de dezembro
+
+A [verificação da TITAN sem root](gpu-titan.md) usou o RadeonSI da série padrão para renderizar fora da tela. Uma sessão separada apresentou uma cópia dos pixels em Xvfb e Weston. O teste com GPU fica fora de `run.sh`. Os resultados por software abaixo descrevem a sessão isolada.
+
 ## O que os registros permitem concluir
 
 O [registro do incidente do Plasma Mobile](https://github.com/exfurr-bash/anland-termux/blob/19ff71b2c8ee591b6a287c1cc8f9922a29072bdf/docs/plasma-mobile-xclipse.md) descreve uma exceção fatal no módulo Samsung SGPU durante uma importação DRM PRIME com KWin ativo. A consulta posterior, somente de leitura, aos registros de reset da Samsung confirmou a falha de paginação no módulo `sgpu` durante a importação. O processo em execução era `kwin_wayland`. O registro não identifica quem produziu o buffer.
@@ -40,7 +44,7 @@ Os arquivos desta seção ficam fora de `patches/series`. A variante de teste `g
 3. [RadeonSI e RADV](patches/03-amd-import-errors.patch) — Interrompe a operação se a obtenção do handle KMS falhar após uma importação. Evita consultar um handle inválido e libera o objeto importado, inclusive em builds com `NDEBUG`.
 4. [Seleção local de dispositivo no EGL/X11](patches/04-egl-x11-local-render.patch) — Depende do patch 01. No Android, se a abertura pelo servidor falhar, exige conexão ativa, DRI3, Present, XFixes 2 e um dispositivo de renderização indicado em `MESA_XCLIPSE_DRM_DEVICE`. Não tenta essa alternativa em modo software. Este experimento não comprova que o servidor aceite compartilhar buffers com o dispositivo.
 
-**Limite importante** — O terceiro patch atua depois da importação. Uma falha dentro do kernel durante a importação pode ocorrer antes de o Mesa receber qualquer retorno. O patch não impede esse pânico. O caminho comum passa por `ac_drm_bo_import` em `src/amd/common/ac_linux_drm.c`. Há também conversão direta por `drmPrimeFDToHandle` no caminho KMS do winsys Gallium. A revisão do fornecedor e a validação da compatibilidade do buffer antes da importação continuam prioritárias. Manter os testes acelerados dessa sessão suspensos no aparelho afetado.
+**Limite importante** — O terceiro patch atua depois da importação. Uma falha dentro do kernel durante a importação pode ocorrer antes de o Mesa receber qualquer retorno. O patch não impede esse pânico. O caminho comum passa por `ac_drm_bo_import` em `src/amd/common/ac_linux_drm.c`. Há também conversão direta por `drmPrimeFDToHandle` no caminho KMS do winsys Gallium. A revisão do fornecedor e a validação da compatibilidade do buffer antes da importação continuam prioritárias. Manter suspensa a reprodução do incidente com compartilhamento PRIME no aparelho afetado.
 
 ## Resultados reproduzidos por software
 
@@ -78,5 +82,5 @@ bash run.sh
 - `build.sh` prepara os utilitários e o cliente EGL. `headers.sh` gera os cabeçalhos Vulkan necessários no build existente de `unified`.
 - `verify.py` usa cópias temporárias, os comandos do Meson e objetos existentes. Nos arquivos de `unified` que usam Vulkan, fornece temporariamente `vulkan_wayland.h` e `vk_android_native_buffer.h` de `full`. O primeiro falta na árvore reduzida e a versão original do segundo requer cabeçalhos AOSP ausentes. O arquivo de apresentação direta de `unified` também requer a adaptação de pthread do patch 0004. Essas adaptações ocorrem nas cópias de teste.
 - As bibliotecas Gallium, RADV, EGL e GLX em `build/series` e `build/guarded` são exclusivas para os testes. A biblioteca EGL de `guarded` inclui um mecanismo de simulação de falha. Não instalar essas bibliotecas.
-- Os testes de EGL e DRI3 extraem as funções das cópias corrigidas durante `verify.py`. Os cabeçalhos gerados não ficam no repositório. O teste de cópia sempre verifica as cores na janela. Se existir `tests/test4-copy/frame-gpu.rgba`, também compara o arquivo local com a nova leitura do Softpipe.
-- Use `run.sh` como entrada da sessão isolada. Ele verifica se as bibliotecas esperadas foram abertas e grava os resultados em `result.*`. Os logs brutos, os binários e os dados do aparelho ficam fora do Git.
+- Os testes de EGL e DRI3 extraem as funções das cópias corrigidas durante `verify.py`. Os cabeçalhos gerados não ficam no repositório. O teste de cópia verifica as cores pela releitura da janela X11 e solicita confirmação de apresentação no Weston via `wp_presentation`. Se existir `tests/test4-copy/frame-gpu.rgba`, também compara o arquivo local com a nova leitura do Softpipe.
+- Use `run.sh` como entrada da sessão isolada. A opção `--replay arquivo.rgba` aceita o quadro de 64 × 64 gerado pelo teste da TITAN e exige igualdade com uma nova leitura do Softpipe antes da cópia. Ele verifica se as bibliotecas esperadas foram abertas e grava os resultados em `result.*`. Os logs brutos, os binários e os dados do aparelho ficam fora do Git.

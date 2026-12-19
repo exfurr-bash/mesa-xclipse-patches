@@ -10,3 +10,7 @@ clang -Wall -Werror -Ibuild window.c build/xdg-shell.c -o build/window $(pkg-con
 clang -shared -fPIC -Wall -Werror $(pkg-config --cflags libdrm) hide-devices.c -o build/hide-devices.so
 clang -Wall -Werror copy-render.c -o build/copy-render $(pkg-config --cflags --libs egl glesv2)
 clang -Wall -Werror copy-present.c -o build/copy-present $(pkg-config --cflags --libs x11)
+xml="$(pkg-config --variable=pkgdatadir wayland-protocols)/stable/presentation-time/presentation-time.xml"
+wayland-scanner client-header "$xml" build/presentation-time.h
+wayland-scanner private-code "$xml" build/presentation-time.c
+clang -Wall -Werror -Ibuild copy-wayland.c build/xdg-shell.c build/presentation-time.c -o build/copy-wayland $(pkg-config --cflags --libs wayland-client)

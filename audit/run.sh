@@ -10,6 +10,10 @@ bash build.sh
    -f build/guarded/lib/libGLX_mesa.so ]] || { echo "Consulte README.md para preparar a pasta build"; exit 2; }
 out="$(mktemp -d "$PWD/result.XXXXXX")"
 echo "$out"
+if [[ "$#" != 0 ]]; then
+    [[ "$#" == 2 && "$1" == --replay && -f "$2" && "$(stat -c %s "$2")" == 16384 ]] || exit 2
+    cp -- "$2" "$out/replay.rgba"
+fi
 env -i HOME="$out" AUDIT_WORKSPACE="$workspace" PATH="$PREFIX/bin:/system/bin" PREFIX="$PREFIX" TMPDIR="$TMPDIR" \
     ANDROID_ROOT=/system ANDROID_DATA=/data XDG_RUNTIME_DIR="$out" \
     WAYLAND_DISPLAY=audit LIBGL_ALWAYS_SOFTWARE=1 LIBGL_DRI3_DISABLE=1 \

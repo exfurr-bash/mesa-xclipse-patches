@@ -49,6 +49,10 @@ O [patch opcional 03](patches/03-amd-import-errors.patch) ainda trata falhas na 
 - O teste de cópia com Softpipe produziu o mesmo RGBA de 64 × 64 do arquivo local identificado como quadro de GPU. Após `XPutImage` e `XGetImage` em Xvfb, os 4.096 pixels RGB estavam corretos. Esse ensaio verifica a cópia explícita. O Mesa não passa automaticamente a copiar a apresentação por CPU.
 - Na retomada, o `su` do Termux não localizou um executável de root. A confirmação do pânico vem da leitura anterior. Não foi possível atualizar os registros protegidos nessa etapa.
 
+## Teste complementar da GPU
+
+Em 19 de dezembro, duas execuções sem root confirmaram a renderização local por RadeonSI com a série padrão. A [rodada com a TITAN](gpu-titan.md) usou outro filtro para proibir as operações de compartilhamento PRIME e os nomes GEM durante a renderização. O rastreamento não registrou tentativa dessas operações. As janelas receberam uma cópia dos pixels em uma sessão separada. O risco de importação pelo KWin continua em aberto.
+
 ## Como interpretar os testes
 
 Os [testes isolados](README.md) exercitam as funções alteradas com contadores, descritores locais e chamadas simuladas. As recusas AMD não chegaram à função de importação da libdrm. Nos casos X11, o destinatário fecha os descritores recebidos exatamente uma vez. Os testes de janela usam Softpipe com bloqueio de ioctls DRM. O rastreamento não mostrou abertura de dispositivo da GPU. Esses resultados têm escopo limitado aos casos exercitados.

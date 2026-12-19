@@ -4,7 +4,7 @@
 
 [O que o Mesa pode evitar no pânico do SGPU](audit/mitigacao-sgpu.md)
 
-**Test 2** includes [patch 0007](patches/0007-xclipse-prime-guard.patch) in the default series. It rejects external buffer imports on the affected Xclipse configuration before calling libdrm. Applications requiring DMA-BUF sharing may fail to start. This is an experimental userspace mitigation. The SGPU kernel panic remains unresolved. Avoid accelerated testing on the affected device.
+**Test 2** includes [patch 0007](patches/0007-xclipse-prime-guard.patch) in the default series. It rejects external buffer imports on the affected Xclipse configuration before calling libdrm. Applications requiring DMA-BUF sharing may fail to start. This is an experimental userspace mitigation. The SGPU kernel panic remains unresolved. Avoid reproducing the PRIME failure on the affected device. [A bounded offscreen GPU test](audit/gpu-titan.md) passed with buffer sharing blocked. Direct accelerated window presentation remains unverified.
 
 Patches 0008 and 0009 handle X11 pixmap import failures and validate DRI3 replies. The four patches in `audit/patches/` are optional, including local DRM device selection for EGL/X11. [Read the test results and limitations](audit/mitigacao-sgpu.md).
 
